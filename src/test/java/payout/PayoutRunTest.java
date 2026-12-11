@@ -146,6 +146,16 @@ class PayoutRunTest extends PayoutSpringTest {
 	}
 
 	@Test
+	void reversedAndOverlongPeriodsAreRejected() throws Exception {
+		Actor actor = actor("InvalidPeriod", true);
+		close(actor, "2026-02-01", "2026-02-01").andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("period_invalid"));
+		close(actor, "2020-01-01", "2026-01-01").andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("period_too_long"));
+		assertThat(payoutCount(actor.merchantId())).isZero();
+	}
+
+	@Test
 	void unfinishedAndFuturePeriodsAreRejected() throws Exception {
 		Actor actor = actor("Clock", true);
 		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 10));
