@@ -1,6 +1,7 @@
 package payout;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -13,6 +14,7 @@ import com.jayway.jsonpath.JsonPath;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -79,6 +81,16 @@ class PayoutRunTest {
 
 		assertThat(count("select count(*) from payout_entries where order_id = :id and kind = 'SALE'", order))
 			.isEqualTo(1L);
+	}
+
+	@Test
+	void refundsCannotExceedTheSale() {
+		long merchant = merchant("Cap");
+		long order = order(merchant, "100.00", "1.00", LocalDate.of(2026, 1, 10));
+		refund(order, "60.00", LocalDate.of(2026, 2, 1));
+		assertThatThrownBy(() -> refund(order, "50.00", LocalDate.of(2026, 2, 2)))
+			.isInstanceOf(DataIntegrityViolationException.class);
+		assertThat(count("select count(*) from refunds where order_id = :id", order)).isEqualTo(1L);
 	}
 
 	@Test

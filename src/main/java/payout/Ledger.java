@@ -125,7 +125,6 @@ class Ledger {
 			.param("start", from)
 			.param("end", to)
 			.update();
-		// shortcut: refunds are not capped at the order balance, add that check before this ledger holds real money.
 		jdbc.sql("""
 				insert into payout_entries (payout_id, order_id, refund_id, kind, amount)
 				select :payout, r.order_id, r.id, 'REFUND', -r.amount
