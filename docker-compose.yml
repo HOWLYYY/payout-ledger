@@ -2,22 +2,28 @@ services:
   db:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: payout
-      POSTGRES_PASSWORD: payout
+      POSTGRES_USER: payout_admin
+      POSTGRES_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
       POSTGRES_DB: payout
+      PAYOUT_APP_PASSWORD: ${PAYOUT_APP_PASSWORD:-payout-app}
+    volumes:
+      - ./docker/init-app-role.sh:/docker-entrypoint-initdb.d/01-init-app-role.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U payout -d payout"]
+      test: ["CMD-SHELL", "pg_isready -U payout_admin -d payout"]
       interval: 2s
       timeout: 5s
       retries: 30
   app:
     build: .
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${PAYOUT_HTTP_PORT:-8080}:8080"
     environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/payout
-      SPRING_DATASOURCE_USERNAME: payout
-      SPRING_DATASOURCE_PASSWORD: payout
+      PAYOUT_DATASOURCE_URL: jdbc:postgresql://db:5432/payout
+      PAYOUT_APP_USERNAME: payout_app
+      PAYOUT_APP_PASSWORD: ${PAYOUT_APP_PASSWORD:-payout-app}
+      PAYOUT_FLYWAY_USER: payout_admin
+      PAYOUT_FLYWAY_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
+      APP_DEMO: "true"
     depends_on:
       db:
         condition: service_healthy

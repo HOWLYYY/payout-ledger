@@ -1,0 +1,121 @@
+package payout;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.List;
+
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+
+class DemoSeedTest {
+
+	@BeforeAll
+	static void databases() throws Exception {
+		try (Connection connection = admin("payout"); Statement statement = connection.createStatement()) {
+			connection.setAutoCommit(true);
+			for (String name : List.of("payout_ordinary", "payout_demo", "payout_upgrade")) {
+				boolean exists;
+				try (ResultSet existing = statement.executeQuery("select 1 from pg_database where datname = '" + name + "'")) {
+					exists = existing.next();
+				}
+				if (!exists) {
+					statement.execute("create database " + name);
+				}
+			}
+		}
+	}
+
+	@Test
+	void cleanOrdinaryDatabaseHasNoHarborGoods() throws Exception {
+		Flyway flyway = flyway("payout_ordinary");
+		new DemoSeedPolicy(false).migrate(flyway);
+		flyway.validate();
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
+		assertThat(version(flyway)).isEqualTo("9");
+	}
+
+	@Test
+	void cleanDemoDatabaseKeepsTheDocumentedSeller() throws Exception {
+		Flyway flyway = flyway("payout_demo");
+		new DemoSeedPolicy(true).migrate(flyway);
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isEqualTo(1L);
+		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl("payout_demo"), "payout_app",
+				"payout-app")) {
+			JdbcClient jdbc = JdbcClient.create(new SingleConnectionDataSource(connection, true));
+			new DemoAccounts(true, jdbc, new BCryptPasswordEncoder()).run(null);
+			assertThat(count(flyway, "select count(*) from api_clients where username = 'harbor' and can_close")).isEqualTo(1L);
+			assertThat(count(flyway, "select count(*) from api_clients where username = 'harbor-reader' and not can_close"))
+				.isEqualTo(1L);
+		}
+	}
+
+	@Test
+	void upgradeFromSeededSchemaKeepsExistingRows() throws Exception {
+		Flyway baseline = Flyway.configure()
+			.dataSource(PostgresSupport.databaseUrl("payout_upgrade"), "payout_admin", "payout-admin")
+			.locations("classpath:db/migration")
+			.target("2")
+			.load();
+		baseline.migrate();
+		try (Connection connection = admin("payout_upgrade"); Statement statement = connection.createStatement()) {
+			connection.setAutoCommit(true);
+			statement.execute("insert into merchants (name) values ('Not Demo')");
+			statement.execute("""
+					insert into orders (merchant_id, amount, fee, ordered_at)
+					select id, 12.34, 0.10, date '2024-05-05' from merchants where name = 'Not Demo'
+					""");
+		}
+		Flyway flyway = flyway("payout_upgrade");
+		new DemoSeedPolicy(false).migrate(flyway);
+		flyway.validate();
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isEqualTo(1L);
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Not Demo'")).isEqualTo(1L);
+		assertThat(sum(flyway, """
+				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
+				""")).isEqualByComparingTo("12.34");
+		assertThat(version(flyway)).isEqualTo("9");
+	}
+
+	private static Flyway flyway(String database) {
+		return Flyway.configure()
+			.dataSource(PostgresSupport.databaseUrl(database), "payout_admin", "payout-admin")
+			.locations("classpath:db/migration")
+			.load();
+	}
+
+	private static Connection admin(String database) throws Exception {
+		return DriverManager.getConnection(PostgresSupport.databaseUrl(database), "payout_admin", "payout-admin");
+	}
+
+	private static long count(Flyway flyway, String sql) throws Exception {
+		try (Connection connection = flyway.getConfiguration().getDataSource().getConnection();
+				Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery(sql)) {
+			rows.next();
+			return rows.getLong(1);
+		}
+	}
+
+	private static BigDecimal sum(Flyway flyway, String sql) throws Exception {
+		try (Connection connection = flyway.getConfiguration().getDataSource().getConnection();
+				Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery(sql)) {
+			rows.next();
+			return rows.getBigDecimal(1);
+		}
+	}
+
+	private static String version(Flyway flyway) {
+		return flyway.info().current().getVersion().getVersion();
+	}
+
+}

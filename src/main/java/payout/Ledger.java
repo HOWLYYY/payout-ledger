@@ -1,88 +1,240 @@
 package payout;
 
 import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
+import org.postgresql.util.PSQLException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.web.server.ResponseStatusException;
 
 @Service
 class Ledger {
 
+	static final int MAX_PAGE_SIZE = 100;
+
+	static final int DEFAULT_PAGE_SIZE = 20;
+
 	private static final long MAX_PERIOD_DAYS = 366;
 
+	private static final Logger log = LoggerFactory.getLogger(Ledger.class);
+
 	private final JdbcClient jdbc;
+
 	private final TransactionTemplate tx;
 
-	Ledger(JdbcClient jdbc, PlatformTransactionManager transactions) {
+	private final Clock clock;
+
+	private final AtomicReference<Runnable> afterSnapshot = new AtomicReference<>();
+
+	private final AtomicReference<Runnable> afterHeader = new AtomicReference<>();
+
+	Ledger(JdbcClient jdbc, PlatformTransactionManager transactions, Clock clock) {
 		this.jdbc = jdbc;
 		this.tx = new TransactionTemplate(transactions);
+		this.clock = clock;
 	}
 
-	PayoutView run(long merchantId, LocalDate from, LocalDate to) {
-		if (!to.isAfter(from)) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "period end must be after period start");
+	void setAfterSnapshot(Runnable probe) {
+		afterSnapshot.set(probe);
+	}
+
+	void setAfterHeader(Runnable probe) {
+		afterHeader.set(probe);
+	}
+
+	PayoutView run(ApiClient client, long merchantId, LocalDate from, LocalDate to, int page, int size) {
+		requireOwner(client, merchantId);
+		if (!client.canClose()) {
+			throw new ApiException(HttpStatus.FORBIDDEN, "forbidden");
 		}
-		if (ChronoUnit.DAYS.between(from, to) > MAX_PERIOD_DAYS) {
-			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "period cannot be longer than 366 days");
-		}
+		checkPeriod(from, to);
 		if (!merchantExists(merchantId)) {
-			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "unknown merchant");
+			throw new ApiException(HttpStatus.NOT_FOUND, "unknown_merchant");
 		}
-		PayoutView existing = find(merchantId, from, to);
+		PayoutView existing = find(merchantId, from, to, page, size);
 		if (existing != null) {
 			return existing;
 		}
 		try {
-			// The payout row and its lines commit together, so a crash cannot close an empty period.
-			PayoutView created = tx.execute(status -> write(merchantId, from, to));
+			PayoutView created = tx.execute(status -> write(merchantId, from, to, page, size));
 			if (created != null) {
 				return created;
 			}
 		}
 		catch (DataIntegrityViolationException ex) {
-			throw overlap();
+			return recover(client, merchantId, from, to, page, size, ex);
 		}
-		PayoutView winner = find(merchantId, from, to);
+		PayoutView winner = find(merchantId, from, to, page, size);
 		if (winner == null) {
-			throw overlap();
+			log.error("payout insert lost the race but no row remained merchant={} from={} to={}", merchantId, from, to);
+			throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error");
 		}
 		return winner;
 	}
 
-	TraceView trace(long orderId) {
-		if (!orderExists(orderId)) {
-			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "unknown order");
+	PayoutView entries(ApiClient client, long payoutId, int page, int size) {
+		checkPage(page, size);
+		Long merchantId = jdbc.sql("select merchant_id from payouts where id = :id")
+			.param("id", payoutId)
+			.query(Long.class)
+			.optional()
+			.orElse(null);
+		if (merchantId == null) {
+			throw new ApiException(HttpStatus.NOT_FOUND, "unknown_payout");
 		}
+		requireOwner(client, merchantId);
+		return page(payoutId, page, size);
+	}
+
+	TraceView trace(ApiClient client, long orderId) {
+		Long merchantId = jdbc.sql("select merchant_id from orders where id = :id")
+			.param("id", orderId)
+			.query(Long.class)
+			.optional()
+			.orElse(null);
+		if (merchantId == null) {
+			throw new ApiException(HttpStatus.NOT_FOUND, "unknown_order");
+		}
+		requireOwner(client, merchantId);
 		List<TraceLine> lines = jdbc.sql("""
-				select p.id as payout_id, p.period_start, p.period_end, e.kind, e.amount
+				select e.id as entry_id, e.refund_id, e.kind, e.amount, e.late,
+					p.id as payout_id, p.period_start, p.period_end
 				from payout_entries e
 				join payouts p on p.id = e.payout_id
 				where e.order_id = :order
-				order by p.period_start, case e.kind when 'SALE' then 1 when 'FEE' then 2 else 3 end
+				order by p.period_start, p.id,
+					case e.kind when 'SALE' then 1 when 'FEE' then 2 else 3 end,
+					e.id
 				""")
 			.param("order", orderId)
 			.query((rs, n) -> new TraceLine(
+				rs.getLong("entry_id"),
 				rs.getLong("payout_id"),
+				nullableLong(rs, "refund_id"),
 				rs.getDate("period_start").toLocalDate(),
 				rs.getDate("period_end").toLocalDate(),
 				rs.getString("kind"),
-				rs.getBigDecimal("amount")))
+				rs.getBigDecimal("amount"),
+				rs.getBoolean("late")))
 			.list();
 		return new TraceView(orderId, lines);
 	}
 
-	private PayoutView write(long merchantId, LocalDate from, LocalDate to) {
-		// Lost the insert to a concurrent retry. That transaction committed the lines.
+	private PayoutView recover(ApiClient client, long merchantId, LocalDate from, LocalDate to, int page, int size,
+			DataIntegrityViolationException ex) {
+		String constraint = constraint(ex);
+		String state = sqlState(ex);
+		if ("payouts_one_period".equals(constraint)) {
+			PayoutView winner = find(merchantId, from, to, page, size);
+			if (winner != null) {
+				return winner;
+			}
+		}
+		if ("payouts_no_overlap".equals(constraint) || "23P01".equals(state)) {
+			PayoutView exact = find(merchantId, from, to, page, size);
+			if (exact != null) {
+				return exact;
+			}
+			log.warn("overlapping payout rejected merchant={} from={} to={} constraint={}", merchantId, from, to, constraint);
+			throw new ApiException(HttpStatus.CONFLICT, "period_overlap");
+		}
+		if (constraint != null && constraint.startsWith("payout_entries_one_")) {
+			log.warn("entry already posted merchant={} from={} to={} constraint={}", merchantId, from, to, constraint);
+			throw new ApiException(HttpStatus.CONFLICT, "already_posted");
+		}
+		log.error("database rejected payout merchant={} from={} to={} constraint={} sqlstate={}", merchantId, from, to,
+				constraint, state, ex);
+		throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error");
+	}
+
+	private void checkPeriod(LocalDate from, LocalDate to) {
+		if (!to.isAfter(from)) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, "period_invalid");
+		}
+		if (ChronoUnit.DAYS.between(from, to) > MAX_PERIOD_DAYS) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, "period_too_long");
+		}
+		if (LocalDate.now(clock).isBefore(to)) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, "period_not_ended");
+		}
+	}
+
+	private static void checkPage(int page, int size) {
+		if (page < 0 || page > 10_000 || size < 1 || size > MAX_PAGE_SIZE) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, "page_invalid");
+		}
+	}
+
+	private static void requireOwner(ApiClient client, long merchantId) {
+		if (client.merchantId() != merchantId) {
+			throw new ApiException(HttpStatus.FORBIDDEN, "forbidden");
+		}
+	}
+
+	private PayoutView write(long merchantId, LocalDate from, LocalDate to, int page, int size) {
+		List<OrderRow> orders = jdbc.sql("""
+				select o.id, o.amount, o.fee, o.ordered_at
+				from orders o
+				where o.merchant_id = :merchant
+					and o.ordered_at < :end
+					and not exists (
+						select 1 from payout_entries e where e.order_id = o.id and e.kind = 'SALE'
+					)
+					and (
+						o.ordered_at >= :start
+						or exists (
+							select 1 from payouts p
+							where p.merchant_id = :merchant
+								and p.period_start <= o.ordered_at
+								and o.ordered_at < p.period_end
+						)
+					)
+				order by o.id
+				""")
+			.param("merchant", merchantId)
+			.param("start", from)
+			.param("end", to)
+			.query((rs, n) -> new OrderRow(rs.getLong("id"), rs.getBigDecimal("amount"), rs.getBigDecimal("fee"),
+					rs.getDate("ordered_at").toLocalDate()))
+			.list();
+		List<RefundRow> refunds = jdbc.sql("""
+				select r.id, r.order_id, r.amount, r.refunded_at
+				from refunds r
+				join orders o on o.id = r.order_id
+				where o.merchant_id = :merchant
+					and r.refunded_at < :end
+					and not exists (select 1 from payout_entries e where e.refund_id = r.id)
+					and (
+						r.refunded_at >= :start
+						or exists (
+							select 1 from payouts p
+							where p.merchant_id = :merchant
+								and p.period_start <= r.refunded_at
+								and r.refunded_at < p.period_end
+						)
+					)
+				order by r.id
+				""")
+			.param("merchant", merchantId)
+			.param("start", from)
+			.param("end", to)
+			.query((rs, n) -> new RefundRow(rs.getLong("id"), rs.getLong("order_id"), rs.getBigDecimal("amount"),
+					rs.getDate("refunded_at").toLocalDate()))
+			.list();
+		fire(afterSnapshot);
 		Optional<Long> id = jdbc.sql("""
 				insert into payouts (merchant_id, period_start, period_end)
 				values (:merchant, :start, :end)
@@ -98,66 +250,81 @@ class Ledger {
 			return null;
 		}
 		long payoutId = id.get();
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, kind, amount)
-				select :payout, o.id, 'SALE', o.amount
-				from orders o
-				where o.merchant_id = :merchant
-					and o.ordered_at >= :start
-					and o.ordered_at < :end
-				""")
-			.param("payout", payoutId)
-			.param("merchant", merchantId)
-			.param("start", from)
-			.param("end", to)
-			.update();
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, kind, amount)
-				select :payout, o.id, 'FEE', -o.fee
-				from orders o
-				where o.merchant_id = :merchant
-					and o.fee > 0
-					and o.ordered_at >= :start
-					and o.ordered_at < :end
-				""")
-			.param("payout", payoutId)
-			.param("merchant", merchantId)
-			.param("start", from)
-			.param("end", to)
-			.update();
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, refund_id, kind, amount)
-				select :payout, r.order_id, r.id, 'REFUND', -r.amount
-				from refunds r
-				join orders o on o.id = r.order_id
-				where o.merchant_id = :merchant
-					and r.refunded_at >= :start
-					and r.refunded_at < :end
-				""")
-			.param("payout", payoutId)
-			.param("merchant", merchantId)
-			.param("start", from)
-			.param("end", to)
-			.update();
-		return load(payoutId);
+		fire(afterHeader);
+		for (OrderRow order : orders) {
+			boolean late = order.orderedAt().isBefore(from);
+			insertEntry(payoutId, order.id(), null, "SALE", order.amount(), late);
+			if (order.fee().signum() > 0) {
+				insertEntry(payoutId, order.id(), null, "FEE", order.fee().negate(), late);
+			}
+		}
+		for (RefundRow refund : refunds) {
+			insertEntry(payoutId, refund.orderId(), refund.id(), "REFUND", refund.amount().negate(),
+					refund.refundedAt().isBefore(from));
+		}
+		return page(payoutId, page, size);
 	}
 
-	private PayoutView find(long merchantId, LocalDate from, LocalDate to) {
-		return assemble(jdbc.sql(SELECT_ENTRIES + """
-				where p.merchant_id = :merchant and p.period_start = :start and p.period_end = :end
-				""" + ORDER_ENTRIES)
+	private void insertEntry(long payoutId, long orderId, Long refundId, String kind, BigDecimal amount, boolean late) {
+		jdbc.sql("""
+				insert into payout_entries (payout_id, order_id, refund_id, kind, amount, late)
+				values (:payout, :order, :refund, :kind, :amount, :late)
+				""")
+			.param("payout", payoutId)
+			.param("order", orderId)
+			.param("refund", refundId)
+			.param("kind", kind)
+			.param("amount", amount)
+			.param("late", late)
+			.update();
+	}
+
+	private PayoutView find(long merchantId, LocalDate from, LocalDate to, int page, int size) {
+		Long id = jdbc.sql("""
+				select id from payouts
+				where merchant_id = :merchant and period_start = :start and period_end = :end
+				""")
 			.param("merchant", merchantId)
 			.param("start", from)
 			.param("end", to)
-			.query(this::mapRow)
-			.list());
+			.query(Long.class)
+			.optional()
+			.orElse(null);
+		if (id == null) {
+			return null;
+		}
+		return page(id, page, size);
 	}
 
-	private PayoutView load(long payoutId) {
-		return assemble(jdbc.sql(SELECT_ENTRIES + "where p.id = :id\n" + ORDER_ENTRIES)
+	private PayoutView page(long payoutId, int page, int size) {
+		checkPage(page, size);
+		Totals totals = jdbc.sql("""
+				select p.id, p.merchant_id, p.period_start, p.period_end,
+					coalesce((select sum(e.amount) from payout_entries e where e.payout_id = p.id), 0) as net,
+					(select count(*) from payout_entries e where e.payout_id = p.id) as entry_count
+				from payouts p
+				where p.id = :id
+				""")
 			.param("id", payoutId)
-			.query(this::mapRow)
-			.list());
+			.query((rs, n) -> new Totals(rs.getLong("id"), rs.getLong("merchant_id"),
+					rs.getDate("period_start").toLocalDate(), rs.getDate("period_end").toLocalDate(),
+					rs.getBigDecimal("net"), rs.getInt("entry_count")))
+			.single();
+		List<EntryView> entries = jdbc.sql("""
+				select id, order_id, refund_id, kind, amount, late
+				from payout_entries
+				where payout_id = :id
+				order by order_id, case kind when 'SALE' then 1 when 'FEE' then 2 else 3 end, id
+				limit :limit offset :offset
+				""")
+			.param("id", payoutId)
+			.param("limit", size)
+			.param("offset", page * size)
+			.query((rs, n) -> new EntryView(rs.getLong("id"), rs.getLong("order_id"), nullableLong(rs, "refund_id"),
+					rs.getString("kind"), rs.getBigDecimal("amount"), rs.getBoolean("late")))
+			.list();
+		return new PayoutView(totals.id(), totals.merchantId(), totals.periodStart(), totals.periodEnd(), totals.net(),
+				totals.entryCount(), page, size, entries);
 	}
 
 	private boolean merchantExists(long id) {
@@ -168,72 +335,58 @@ class Ledger {
 			.isPresent();
 	}
 
-	private boolean orderExists(long id) {
-		return jdbc.sql("select id from orders where id = :id")
-			.param("id", id)
-			.query(Long.class)
-			.optional()
-			.isPresent();
-	}
-
-	private Row mapRow(java.sql.ResultSet rs, int n) throws java.sql.SQLException {
-		return new Row(
-			rs.getLong("id"),
-			rs.getLong("merchant_id"),
-			rs.getDate("period_start").toLocalDate(),
-			rs.getDate("period_end").toLocalDate(),
-			rs.getObject("order_id") == null ? null : rs.getLong("order_id"),
-			rs.getObject("refund_id") == null ? null : rs.getLong("refund_id"),
-			rs.getString("kind"),
-			rs.getBigDecimal("amount"));
-	}
-
-	private static PayoutView assemble(List<Row> rows) {
-		if (rows.isEmpty()) {
-			return null;
+	private static void fire(AtomicReference<Runnable> probe) {
+		Runnable runnable = probe.getAndSet(null);
+		if (runnable != null) {
+			runnable.run();
 		}
-		Row head = rows.get(0);
-		List<EntryView> entries = new ArrayList<>();
-		for (Row row : rows) {
-			if (row.kind() != null) {
-				entries.add(new EntryView(row.orderId(), row.refundId(), row.kind(), row.amount()));
+	}
+
+	private static Long nullableLong(ResultSet rs, String column) throws SQLException {
+		long value = rs.getLong(column);
+		return rs.wasNull() ? null : value;
+	}
+
+	private static String constraint(Throwable ex) {
+		for (Throwable current = ex; current != null; current = current.getCause()) {
+			if (current instanceof PSQLException psql && psql.getServerErrorMessage() != null) {
+				return psql.getServerErrorMessage().getConstraint();
 			}
 		}
-		BigDecimal net = entries.stream().map(EntryView::amount).reduce(BigDecimal.ZERO, BigDecimal::add);
-		return new PayoutView(head.id(), head.merchantId(), head.periodStart(), head.periodEnd(), net, entries);
+		return null;
 	}
 
-	private static ResponseStatusException overlap() {
-		return new ResponseStatusException(HttpStatus.CONFLICT,
-			"a sale, fee or refund in this period is already on another payout");
+	private static String sqlState(Throwable ex) {
+		for (Throwable current = ex; current != null; current = current.getCause()) {
+			if (current instanceof PSQLException psql) {
+				return psql.getSQLState();
+			}
+		}
+		return null;
 	}
 
-	private static final String SELECT_ENTRIES = """
-			select p.id, p.merchant_id, p.period_start, p.period_end,
-				e.order_id, e.refund_id, e.kind, e.amount
-			from payouts p
-			left join payout_entries e on e.payout_id = p.id
-			""";
+	private record OrderRow(long id, BigDecimal amount, BigDecimal fee, LocalDate orderedAt) {
+	}
 
-	private static final String ORDER_ENTRIES = """
-			order by e.order_id, case e.kind when 'SALE' then 1 when 'FEE' then 2 else 3 end
-			""";
+	private record RefundRow(long id, long orderId, BigDecimal amount, LocalDate refundedAt) {
+	}
 
-	private record Row(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, Long orderId,
-			Long refundId, String kind, BigDecimal amount) {
+	private record Totals(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net,
+			int entryCount) {
 	}
 
 }
 
-record PayoutView(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net,
-		List<EntryView> entries) {
+record PayoutView(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net, int entryCount,
+		int page, int size, List<EntryView> entries) {
 }
 
-record EntryView(long orderId, Long refundId, String kind, BigDecimal amount) {
+record EntryView(long id, long orderId, Long refundId, String kind, BigDecimal amount, boolean late) {
 }
 
 record TraceView(long orderId, List<TraceLine> lines) {
 }
 
-record TraceLine(long payoutId, LocalDate periodStart, LocalDate periodEnd, String kind, BigDecimal amount) {
+record TraceLine(long entryId, long payoutId, Long refundId, LocalDate periodStart, LocalDate periodEnd, String kind,
+		BigDecimal amount, boolean late) {
 }

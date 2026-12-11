@@ -21,14 +21,22 @@ class PayoutApi {
 
 	@PostMapping("/payouts")
 	@Operation(summary = "Close a payout period. The same period again returns the original payout.")
-	PayoutView run(@RequestParam long merchantId, @RequestParam LocalDate from, @RequestParam LocalDate to) {
-		return ledger.run(merchantId, from, to);
+	PayoutView run(@RequestParam long merchantId, @RequestParam LocalDate from, @RequestParam LocalDate to,
+			@RequestParam(defaultValue = "0") int page, @RequestParam(defaultValue = "" + Ledger.DEFAULT_PAGE_SIZE) int size) {
+		return ledger.run(ApiClients.current(), merchantId, from, to, page, size);
+	}
+
+	@GetMapping("/payouts/{id}/entries")
+	@Operation(summary = "One page of payout lines. net and entryCount cover the whole payout.")
+	PayoutView entries(@PathVariable long id, @RequestParam(defaultValue = "0") int page,
+			@RequestParam(defaultValue = "" + Ledger.DEFAULT_PAGE_SIZE) int size) {
+		return ledger.entries(ApiClients.current(), id, page, size);
 	}
 
 	@GetMapping("/orders/{orderId}/trace")
 	@Operation(summary = "Sales, fees and refunds for one order across payouts.")
 	TraceView trace(@PathVariable long orderId) {
-		return ledger.trace(orderId);
+		return ledger.trace(ApiClients.current(), orderId);
 	}
 
 }
