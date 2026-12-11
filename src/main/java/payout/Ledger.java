@@ -2,6 +2,7 @@ package payout;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -17,6 +18,8 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 class Ledger {
 
+	private static final long MAX_PERIOD_DAYS = 366;
+
 	private final JdbcClient jdbc;
 	private final TransactionTemplate tx;
 
@@ -29,7 +32,10 @@ class Ledger {
 		if (!to.isAfter(from)) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "period end must be after period start");
 		}
-		if (!exists("merchants", merchantId)) {
+		if (ChronoUnit.DAYS.between(from, to) > MAX_PERIOD_DAYS) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "period cannot be longer than 366 days");
+		}
+		if (!merchantExists(merchantId)) {
 			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "unknown merchant");
 		}
 		PayoutView existing = find(merchantId, from, to);
@@ -54,7 +60,7 @@ class Ledger {
 	}
 
 	TraceView trace(long orderId) {
-		if (!exists("orders", orderId)) {
+		if (!orderExists(orderId)) {
 			throw new ResponseStatusException(HttpStatus.NOT_FOUND, "unknown order");
 		}
 		List<TraceLine> lines = jdbc.sql("""
@@ -155,8 +161,16 @@ class Ledger {
 			.list());
 	}
 
-	private boolean exists(String table, long id) {
-		return jdbc.sql("select id from " + table + " where id = :id")
+	private boolean merchantExists(long id) {
+		return jdbc.sql("select id from merchants where id = :id")
+			.param("id", id)
+			.query(Long.class)
+			.optional()
+			.isPresent();
+	}
+
+	private boolean orderExists(long id) {
+		return jdbc.sql("select id from orders where id = :id")
 			.param("id", id)
 			.query(Long.class)
 			.optional()

@@ -87,6 +87,8 @@ class PayoutRunTest {
 			.andExpect(status().isNotFound());
 		http.perform(post("/payouts").param("merchantId", "1").param("from", "2026-02-01").param("to", "2026-02-01"))
 			.andExpect(status().isBadRequest());
+		http.perform(post("/payouts").param("merchantId", "1").param("from", "2020-01-01").param("to", "2026-01-01"))
+			.andExpect(status().isBadRequest());
 		http.perform(get("/orders/99999/trace")).andExpect(status().isNotFound());
 	}
 
