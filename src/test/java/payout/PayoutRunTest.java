@@ -361,30 +361,32 @@ class PayoutRunTest extends PayoutSpringTest {
 		}
 		long before = count("select count(*) from payout_entries where payout_id = :id", idOf(closed));
 		assertThat(before).isEqualTo(2L);
-		assertThatThrownBy(() -> jdbc.sql("delete from payout_entries where payout_id = :id").param("id", idOf(closed)).update())
-			.isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("update payout_entries set amount = 0 where payout_id = :id")
+		assertInsufficientPrivilege(() -> jdbc.sql("delete from payout_entries where payout_id = :id")
 			.param("id", idOf(closed))
-			.update()).isInstanceOf(DataAccessException.class);
+			.update());
+		assertInsufficientPrivilege(() -> jdbc.sql("update payout_entries set amount = 0 where payout_id = :id")
+			.param("id", idOf(closed))
+			.update());
 		assertThat(count("select count(*) from payout_entries where payout_id = :id", idOf(closed))).isEqualTo(before);
-		assertThatThrownBy(() -> jdbc.sql("""
+		assertInsufficientPrivilege(() -> jdbc.sql("""
 				insert into api_clients (username, password_hash, merchant_id, can_close)
 				values ('escalation', 'x', :id, true)
-				""").param("id", actor.merchantId()).update()).isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("insert into merchants (name) values ('nope')").update())
-			.isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("""
+				""").param("id", actor.merchantId()).update());
+		assertInsufficientPrivilege(() -> jdbc.sql("insert into merchants (name) values ('nope')").update());
+		assertInsufficientPrivilege(() -> jdbc.sql("""
 				insert into orders (merchant_id, amount, fee, ordered_at)
 				values (:id, 1.00, 0.10, date '2026-01-01')
-				""").param("id", actor.merchantId()).update()).isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("""
+				""").param("id", actor.merchantId()).update());
+		long sourceOrder = jdbc.sql("select id from orders where merchant_id = :id limit 1")
+			.param("id", actor.merchantId())
+			.query(Long.class)
+			.single();
+		assertInsufficientPrivilege(() -> jdbc.sql("""
 				insert into refunds (order_id, amount, refunded_at)
 				values (:id, 1.00, date '2026-01-02')
-				""").param("id", jdbc.sql("select id from orders where merchant_id = :id limit 1")
-					.param("id", actor.merchantId()).query(Long.class).single()).update())
-			.isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("create table escalation_probe (id int)").update()).isInstanceOf(DataAccessException.class);
-		assertThatThrownBy(() -> jdbc.sql("alter role payout_app superuser").update()).isInstanceOf(DataAccessException.class);
+				""").param("id", sourceOrder).update());
+		assertInsufficientPrivilege(() -> jdbc.sql("create table escalation_probe (id int)").update());
+		assertInsufficientPrivilege(() -> jdbc.sql("alter role payout_app superuser").update());
 		trace(actor, jdbc.sql("select id from orders where merchant_id = :id limit 1")
 			.param("id", actor.merchantId())
 			.query(Long.class)
@@ -507,9 +509,38 @@ class PayoutRunTest extends PayoutSpringTest {
 	}
 
 	@Test
+	void pageOffsetUsesALongProduct() throws Exception {
+		Actor actor = actor("Offset", true);
+		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		String closed = closeOk(actor, "2026-01-01", "2026-02-01");
+		int page = Integer.MAX_VALUE / 2 + 1;
+		int size = 2;
+		assertThat(page * size).isNegative();
+		assertThat((long) page * size).isGreaterThan(Integer.MAX_VALUE);
+		String body = http.perform(get("/payouts/{id}/entries", idOf(closed))
+				.header("Authorization", basic(actor.username()))
+				.param("page", Integer.toString(page))
+				.param("size", Integer.toString(size)))
+			.andExpect(status().isOk())
+			.andReturn()
+			.getResponse()
+			.getContentAsString();
+		assertMoney(body, "$.net", "9.00");
+		assertThat(JsonPath.<Integer>read(body, "$.entryCount")).isEqualTo(2);
+		assertThat(JsonPath.<List<Integer>>read(body, "$.entries")).isEmpty();
+	}
+
+	@Test
 	void queryPlansReportActualRowsAndBuffers() throws Exception {
+		Actor small = actor("PlansSmall", true);
+		order(small.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		long smallPayout = idOf(closeOk(small, "2026-01-01", "2026-02-01"));
+		Actor medium = actor("PlansMedium", true);
+		order(medium.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		order(medium.merchantId(), "20.00", "2.00", LocalDate.of(2026, 1, 5));
+		long mediumPayout = idOf(closeOk(medium, "2026-01-01", "2026-02-01"));
 		Actor actor = actor("Plans", true);
-		try (Connection connection = adminConnection();
+		try (Connection connection = loaderConnection();
 				PreparedStatement statement = connection.prepareStatement("""
 						insert into orders (merchant_id, amount, fee, ordered_at) values (?, 10.00, 1.00, ?)
 						""")) {
@@ -537,12 +568,16 @@ class PayoutRunTest extends PayoutSpringTest {
 				%s
 				limit 20 offset 0
 				""".formatted(idOf(closed), Ledger.ENTRY_SORT));
-		String totalsPlan = explainAnalyze(Ledger.TOTALS_SQL.replace(":id", Long.toString(idOf(closed))));
-		System.out.println("QUERY_PLAN sales-insert payoutSize=" + entryCount + "\n" + salesPlan);
-		System.out.println("QUERY_PLAN fees-insert payoutSize=" + entryCount + "\n" + feesPlan);
-		System.out.println("QUERY_PLAN refunds-insert payoutSize=" + entryCount + "\n" + refundsPlan);
-		System.out.println("QUERY_PLAN page payoutSize=" + entryCount + "\n" + pagePlan);
-		System.out.println("QUERY_PLAN totals payoutSize=" + entryCount + "\n" + totalsPlan);
+		String smallHead = explainAnalyze(Ledger.PAYOUT_HEAD_SQL.replace(":id", Long.toString(smallPayout)));
+		String mediumHead = explainAnalyze(Ledger.PAYOUT_HEAD_SQL.replace(":id", Long.toString(mediumPayout)));
+		String totalsPlan = explainAnalyze(Ledger.PAYOUT_HEAD_SQL.replace(":id", Long.toString(idOf(closed))));
+		System.out.println("QUERY_PLAN sales-insert knownLargeEntries=" + entryCount + "\n" + salesPlan);
+		System.out.println("QUERY_PLAN fees-insert knownLargeEntries=" + entryCount + "\n" + feesPlan);
+		System.out.println("QUERY_PLAN refunds-insert knownLargeEntries=" + entryCount + "\n" + refundsPlan);
+		System.out.println("QUERY_PLAN page knownLargeEntries=" + entryCount + "\n" + pagePlan);
+		System.out.println("QUERY_PLAN head knownSmallEntries=2\n" + smallHead);
+		System.out.println("QUERY_PLAN head knownMediumEntries=4\n" + mediumHead);
+		System.out.println("QUERY_PLAN head knownLargeEntries=" + entryCount + "\n" + totalsPlan);
 		assertThat(salesPlan).contains("actual time=").contains("Buffers:");
 		assertThat(feesPlan).contains("actual time=").contains("Buffers:");
 		assertThat(refundsPlan).contains("actual time=").contains("Buffers:");
@@ -550,7 +585,24 @@ class PayoutRunTest extends PayoutSpringTest {
 		assertThat(totalsPlan).contains("actual time=").contains("Buffers:");
 		assertThat(firstActualRows(pagePlan)).isLessThanOrEqualTo(20);
 		assertThat(maxActualRows(salesPlan)).isGreaterThan(1000);
-		assertThat(maxActualRows(totalsPlan)).isGreaterThan(1000);
+		assertThat(maxActualRows(smallHead)).isEqualTo(2);
+		assertThat(maxActualRows(mediumHead)).isEqualTo(4);
+		assertThat(maxActualRows(totalsPlan)).isEqualTo(entryCount);
+	}
+
+	private void assertInsufficientPrivilege(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
+		Throwable thrown = org.assertj.core.api.Assertions.catchThrowable(call);
+		assertThat(thrown).isInstanceOf(DataAccessException.class);
+		assertThat(sqlState(thrown)).isEqualTo("42501");
+	}
+
+	private static String sqlState(Throwable error) {
+		for (Throwable current = error; current != null; current = current.getCause()) {
+			if (current instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
+				return sql.getSQLState();
+			}
+		}
+		return "";
 	}
 
 	private boolean insertRefundQuietly(long order, String amount) {

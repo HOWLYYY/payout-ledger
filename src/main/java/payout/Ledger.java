@@ -91,10 +91,12 @@ class Ledger {
 				)
 			""";
 
-	static final String TOTALS_SQL = """
-			select coalesce(sum(amount), 0), count(*)
-			from payout_entries
-			where payout_id = :id
+	static final String PAYOUT_HEAD_SQL = """
+			select p.id, p.merchant_id, p.period_start, p.period_end,
+				coalesce((select sum(e.amount) from payout_entries e where e.payout_id = p.id), 0) as net,
+				(select count(*) from payout_entries e where e.payout_id = p.id) as entry_count
+			from payouts p
+			where p.id = :id
 			""";
 
 	private final AtomicReference<Runnable> afterSales = new AtomicReference<>();
@@ -302,17 +304,11 @@ class Ledger {
 
 	private PayoutView page(long payoutId, int page, int size) {
 		checkPage(page, size);
-		Totals totals = jdbc.sql("""
-				select p.id, p.merchant_id, p.period_start, p.period_end,
-					coalesce((select sum(e.amount) from payout_entries e where e.payout_id = p.id), 0) as net,
-					(select count(*) from payout_entries e where e.payout_id = p.id) as entry_count
-				from payouts p
-				where p.id = :id
-				""")
+		Totals totals = jdbc.sql(PAYOUT_HEAD_SQL)
 			.param("id", payoutId)
 			.query((rs, n) -> new Totals(rs.getLong("id"), rs.getLong("merchant_id"),
 					rs.getDate("period_start").toLocalDate(), rs.getDate("period_end").toLocalDate(),
-					rs.getBigDecimal("net"), rs.getInt("entry_count")))
+					rs.getBigDecimal("net"), rs.getLong("entry_count")))
 			.single();
 		List<EntryView> entries = jdbc.sql("""
 				select id, order_id, refund_id, kind, amount, late
@@ -323,7 +319,7 @@ class Ledger {
 				""")
 			.param("id", payoutId)
 			.param("limit", size)
-			.param("offset", page * size)
+			.param("offset", (long) page * size)
 			.query((rs, n) -> new EntryView(rs.getLong("id"), rs.getLong("order_id"), nullableLong(rs, "refund_id"),
 					rs.getString("kind"), rs.getBigDecimal("amount"), rs.getBoolean("late")))
 			.list();
@@ -370,12 +366,12 @@ class Ledger {
 	}
 
 	private record Totals(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net,
-			int entryCount) {
+			long entryCount) {
 	}
 
 }
 
-record PayoutView(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net, int entryCount,
+record PayoutView(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net, long entryCount,
 		int page, int size, List<EntryView> entries) {
 }
 

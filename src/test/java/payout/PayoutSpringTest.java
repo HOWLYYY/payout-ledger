@@ -111,14 +111,14 @@ abstract class PayoutSpringTest {
 	}
 
 	long merchant(String name) {
-		return admin().sql("insert into merchants (name) values (:name) returning id")
+		return loader().sql("insert into merchants (name) values (:name) returning id")
 			.param("name", name)
 			.query(Long.class)
 			.single();
 	}
 
 	long order(long merchant, String amount, String fee, LocalDate day) {
-		return admin().sql("""
+		return loader().sql("""
 				insert into orders (merchant_id, amount, fee, ordered_at)
 				values (:merchant, :amount, :fee, :day)
 				returning id
@@ -131,13 +131,36 @@ abstract class PayoutSpringTest {
 			.single();
 	}
 
+	private volatile boolean loaderReady;
+
 	JdbcClient admin() {
 		return JdbcClient.create(new DriverManagerDataSource(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_admin",
 				"payout-admin"));
 	}
 
+	JdbcClient loader() {
+		ensureLoader();
+		return JdbcClient.create(new DriverManagerDataSource(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_loader",
+				"payout-loader"));
+	}
+
+	Connection loaderConnection() throws java.sql.SQLException {
+		ensureLoader();
+		return java.sql.DriverManager.getConnection(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_loader",
+				"payout-loader");
+	}
+
+	private void ensureLoader() {
+		if (loaderReady) {
+			return;
+		}
+		admin().sql("grant select, insert on merchants, orders, refunds to payout_loader").update();
+		admin().sql("grant usage, select on merchants_id_seq, orders_id_seq, refunds_id_seq to payout_loader").update();
+		loaderReady = true;
+	}
+
 	void orderAndRefundCommitted(long merchant, String amount, String fee, String refund, LocalDate day) {
-		try (Connection connection = adminConnection()) {
+		try (Connection connection = loaderConnection()) {
 			connection.setAutoCommit(false);
 			long orderId;
 			try (PreparedStatement statement = connection.prepareStatement("""
@@ -168,7 +191,7 @@ abstract class PayoutSpringTest {
 	}
 
 	void orderCommitted(long merchant, String amount, String fee, LocalDate day) {
-		try (Connection connection = adminConnection()) {
+		try (Connection connection = loaderConnection()) {
 			connection.setAutoCommit(true);
 			try (PreparedStatement statement = connection.prepareStatement("""
 					insert into orders (merchant_id, amount, fee, ordered_at) values (?, ?, ?, ?)
@@ -190,7 +213,7 @@ abstract class PayoutSpringTest {
 	}
 
 	void refund(long order, String amount, LocalDate day) {
-		admin().sql("""
+		loader().sql("""
 				insert into refunds (order_id, amount, refunded_at)
 				values (:order, :amount, :day)
 				""")
