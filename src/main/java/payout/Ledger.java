@@ -17,7 +17,9 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
@@ -37,22 +39,37 @@ class Ledger {
 
 	private final Clock clock;
 
-	private final AtomicReference<Runnable> afterSnapshot = new AtomicReference<>();
+	static final String ENTRY_SORT = "order by order_id, case kind when 'SALE' then 1 when 'FEE' then 2 else 3 end, id";
 
-	private final AtomicReference<Runnable> afterHeader = new AtomicReference<>();
+	private static final String OPEN_ORDERS = """
+			from orders o
+			where o.merchant_id = :merchant
+				and o.ordered_at < :end
+				and not exists (
+					select 1 from payout_entries e where e.order_id = o.id and e.kind = 'SALE'
+				)
+				and (
+					o.ordered_at >= :start
+					or exists (
+						select 1 from payouts p
+						where p.merchant_id = :merchant
+							and p.period_start <= o.ordered_at
+							and o.ordered_at < p.period_end
+					)
+				)
+			""";
+
+	private final AtomicReference<Runnable> afterSales = new AtomicReference<>();
 
 	Ledger(JdbcClient jdbc, PlatformTransactionManager transactions, Clock clock) {
 		this.jdbc = jdbc;
 		this.tx = new TransactionTemplate(transactions);
+		this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
 		this.clock = clock;
 	}
 
-	void setAfterSnapshot(Runnable probe) {
-		afterSnapshot.set(probe);
-	}
-
-	void setAfterHeader(Runnable probe) {
-		afterHeader.set(probe);
+	void setAfterSales(Runnable probe) {
+		afterSales.set(probe);
 	}
 
 	PayoutView run(ApiClient client, long merchantId, LocalDate from, LocalDate to, int page, int size) {
@@ -75,7 +92,15 @@ class Ledger {
 			}
 		}
 		catch (DataIntegrityViolationException ex) {
-			return recover(client, merchantId, from, to, page, size, ex);
+			return recover(merchantId, from, to, page, size, ex);
+		}
+		catch (TransientDataAccessException ex) {
+			log.warn("payout close hit a serialization conflict merchant={} from={} to={}", merchantId, from, to);
+			PayoutView winner = find(merchantId, from, to, page, size);
+			if (winner != null) {
+				return winner;
+			}
+			throw new ApiException(HttpStatus.CONFLICT, "period_overlap");
 		}
 		PayoutView winner = find(merchantId, from, to, page, size);
 		if (winner == null) {
@@ -133,7 +158,7 @@ class Ledger {
 		return new TraceView(orderId, lines);
 	}
 
-	private PayoutView recover(ApiClient client, long merchantId, LocalDate from, LocalDate to, int page, int size,
+	private PayoutView recover(long merchantId, LocalDate from, LocalDate to, int page, int size,
 			DataIntegrityViolationException ex) {
 		String constraint = constraint(ex);
 		String state = sqlState(ex);
@@ -185,56 +210,8 @@ class Ledger {
 	}
 
 	private PayoutView write(long merchantId, LocalDate from, LocalDate to, int page, int size) {
-		List<OrderRow> orders = jdbc.sql("""
-				select o.id, o.amount, o.fee, o.ordered_at
-				from orders o
-				where o.merchant_id = :merchant
-					and o.ordered_at < :end
-					and not exists (
-						select 1 from payout_entries e where e.order_id = o.id and e.kind = 'SALE'
-					)
-					and (
-						o.ordered_at >= :start
-						or exists (
-							select 1 from payouts p
-							where p.merchant_id = :merchant
-								and p.period_start <= o.ordered_at
-								and o.ordered_at < p.period_end
-						)
-					)
-				order by o.id
-				""")
-			.param("merchant", merchantId)
-			.param("start", from)
-			.param("end", to)
-			.query((rs, n) -> new OrderRow(rs.getLong("id"), rs.getBigDecimal("amount"), rs.getBigDecimal("fee"),
-					rs.getDate("ordered_at").toLocalDate()))
-			.list();
-		List<RefundRow> refunds = jdbc.sql("""
-				select r.id, r.order_id, r.amount, r.refunded_at
-				from refunds r
-				join orders o on o.id = r.order_id
-				where o.merchant_id = :merchant
-					and r.refunded_at < :end
-					and not exists (select 1 from payout_entries e where e.refund_id = r.id)
-					and (
-						r.refunded_at >= :start
-						or exists (
-							select 1 from payouts p
-							where p.merchant_id = :merchant
-								and p.period_start <= r.refunded_at
-								and r.refunded_at < p.period_end
-						)
-					)
-				order by r.id
-				""")
-			.param("merchant", merchantId)
-			.param("start", from)
-			.param("end", to)
-			.query((rs, n) -> new RefundRow(rs.getLong("id"), rs.getLong("order_id"), rs.getBigDecimal("amount"),
-					rs.getDate("refunded_at").toLocalDate()))
-			.list();
-		fire(afterSnapshot);
+		// Repeatable read starts at this insert. Later statements in the transaction
+		// keep that snapshot, so an order and its refund committed together cannot split.
 		Optional<Long> id = jdbc.sql("""
 				insert into payouts (merchant_id, period_start, period_end)
 				values (:merchant, :start, :end)
@@ -250,33 +227,49 @@ class Ledger {
 			return null;
 		}
 		long payoutId = id.get();
-		fire(afterHeader);
-		for (OrderRow order : orders) {
-			boolean late = order.orderedAt().isBefore(from);
-			insertEntry(payoutId, order.id(), null, "SALE", order.amount(), late);
-			if (order.fee().signum() > 0) {
-				insertEntry(payoutId, order.id(), null, "FEE", order.fee().negate(), late);
-			}
-		}
-		for (RefundRow refund : refunds) {
-			insertEntry(payoutId, refund.orderId(), refund.id(), "REFUND", refund.amount().negate(),
-					refund.refundedAt().isBefore(from));
-		}
-		return page(payoutId, page, size);
-	}
-
-	private void insertEntry(long payoutId, long orderId, Long refundId, String kind, BigDecimal amount, boolean late) {
 		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, refund_id, kind, amount, late)
-				values (:payout, :order, :refund, :kind, :amount, :late)
+				insert into payout_entries (payout_id, order_id, kind, amount, late)
+				select :payout, o.id, 'SALE', o.amount, (o.ordered_at < cast(:start as date))
+				""" + OPEN_ORDERS)
+			.param("payout", payoutId)
+			.param("merchant", merchantId)
+			.param("start", from)
+			.param("end", to)
+			.update();
+		fire(afterSales);
+		jdbc.sql("""
+				insert into payout_entries (payout_id, order_id, kind, amount, late)
+				select e.payout_id, e.order_id, 'FEE', -o.fee, e.late
+				from payout_entries e
+				join orders o on o.id = e.order_id
+				where e.payout_id = :payout and e.kind = 'SALE' and o.fee > 0
 				""")
 			.param("payout", payoutId)
-			.param("order", orderId)
-			.param("refund", refundId)
-			.param("kind", kind)
-			.param("amount", amount)
-			.param("late", late)
 			.update();
+		jdbc.sql("""
+				insert into payout_entries (payout_id, order_id, refund_id, kind, amount, late)
+				select :payout, r.order_id, r.id, 'REFUND', -r.amount, (r.refunded_at < cast(:start as date))
+				from refunds r
+				join orders o on o.id = r.order_id
+				where o.merchant_id = :merchant
+					and r.refunded_at < :end
+					and not exists (select 1 from payout_entries e where e.refund_id = r.id)
+					and (
+						r.refunded_at >= :start
+						or exists (
+							select 1 from payouts p
+							where p.merchant_id = :merchant
+								and p.period_start <= r.refunded_at
+								and r.refunded_at < p.period_end
+						)
+					)
+				""")
+			.param("payout", payoutId)
+			.param("merchant", merchantId)
+			.param("start", from)
+			.param("end", to)
+			.update();
+		return page(payoutId, page, size);
 	}
 
 	private PayoutView find(long merchantId, LocalDate from, LocalDate to, int page, int size) {
@@ -314,7 +307,7 @@ class Ledger {
 				select id, order_id, refund_id, kind, amount, late
 				from payout_entries
 				where payout_id = :id
-				order by order_id, case kind when 'SALE' then 1 when 'FEE' then 2 else 3 end, id
+				""" + "\n" + ENTRY_SORT + "\n" + """
 				limit :limit offset :offset
 				""")
 			.param("id", payoutId)
@@ -363,12 +356,6 @@ class Ledger {
 			}
 		}
 		return null;
-	}
-
-	private record OrderRow(long id, BigDecimal amount, BigDecimal fee, LocalDate orderedAt) {
-	}
-
-	private record RefundRow(long id, long orderId, BigDecimal amount, LocalDate refundedAt) {
 	}
 
 	private record Totals(long id, long merchantId, LocalDate periodStart, LocalDate periodEnd, BigDecimal net,

@@ -13,6 +13,22 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+  migrate:
+    build: .
+    environment:
+      SPRING_MAIN_WEB_APPLICATION_TYPE: none
+      PAYOUT_DATASOURCE_URL: jdbc:postgresql://db:5432/payout
+      PAYOUT_APP_USERNAME: payout_admin
+      PAYOUT_APP_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
+      PAYOUT_FLYWAY_ENABLED: "true"
+      PAYOUT_FLYWAY_USER: payout_admin
+      PAYOUT_FLYWAY_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
+      APP_DEMO: "true"
+      APP_MIGRATE_ONLY: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
   app:
     build: .
     ports:
@@ -21,9 +37,7 @@ services:
       PAYOUT_DATASOURCE_URL: jdbc:postgresql://db:5432/payout
       PAYOUT_APP_USERNAME: payout_app
       PAYOUT_APP_PASSWORD: ${PAYOUT_APP_PASSWORD:-payout-app}
-      PAYOUT_FLYWAY_USER: payout_admin
-      PAYOUT_FLYWAY_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
-      APP_DEMO: "true"
+      PAYOUT_FLYWAY_ENABLED: "false"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

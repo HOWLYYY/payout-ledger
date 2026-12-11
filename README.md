@@ -8,7 +8,7 @@ Accounting dates are calendar dates in `Europe/Berlin`. A period is half-open: `
 
 ## Rules
 
-Closing a period writes one payout and its lines in a single transaction. The sale rows and their fees are taken from one snapshot, so a sale and its non-zero fee are posted together.
+Closing a period writes one payout and its lines in one repeatable-read transaction. PostgreSQL inserts the lines with `INSERT … SELECT`; the service does not load the period into a Java list. A sale and its non-zero fee come from the sale rows just written, so a fee cannot appear without its sale. An order and its refund committed together while the period is closing stay out of that payout and are both posted, once, on the next one.
 
 - an order dated in `[from, to)` that is not yet posted becomes a `SALE` and, when the fee is non-zero, a `FEE`
 - a refund dated in `[from, to)` that is not yet posted becomes a `REFUND` for the negated amount, with `order_id` and `refund_id` pointing at the original records
@@ -32,7 +32,9 @@ export PAYOUT_APP_PASSWORD=payout-app
 docker compose up --build
 ```
 
-Those two passwords are local demo defaults. `APP_DEMO=true` in Compose loads Harbor Goods. A normal start with `APP_DEMO=false` applies the schema and does not insert that seller. If this database already ran the original seed, the seller is left in place; startup does not delete rows that happen to look like the demo.
+Compose runs a one-shot `migrate` container, then the API. Only `migrate` receives `PAYOUT_FLYWAY_PASSWORD`. The API process uses `payout_app` and does not get that password. `payout_app` can read `api_clients` and cannot insert a client, so it cannot grant itself the right to close a payout. The demo logins are created by `migrate` while `APP_DEMO=true`.
+
+Those two passwords are local demo defaults. A normal start with `APP_DEMO=false` applies the schema and does not insert Harbor Goods. If this database already ran the original seed, the seller is left in place; startup does not delete rows that happen to look like the demo. Two ordinary processes starting together take one database lock before recording that skipped seed, so the history row is written once.
 
 Harbor Goods is merchant `1` on a fresh demo database. Order `1` is a January sale of 250.00 with a fee of 7.50. Order `2` is 80.00 with a fee of 2.00. A refund of 40.00 for order `1` is dated in February.
 

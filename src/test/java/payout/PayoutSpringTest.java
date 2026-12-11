@@ -18,6 +18,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -56,8 +57,7 @@ abstract class PayoutSpringTest {
 	@AfterEach
 	void resetProbes() {
 		clock.reset();
-		ledger.setAfterSnapshot(null);
-		ledger.setAfterHeader(null);
+		ledger.setAfterSales(null);
 	}
 
 	record Actor(long merchantId, String username) {
@@ -66,7 +66,7 @@ abstract class PayoutSpringTest {
 	Actor actor(String name, boolean canClose) {
 		long merchantId = merchant(name);
 		String username = name.toLowerCase().replace(' ', '-') + "-" + merchantId;
-		jdbc.sql("""
+		admin().sql("""
 				insert into api_clients (username, password_hash, merchant_id, can_close)
 				values (:username, :password, :merchant, :canClose)
 				""")
@@ -80,7 +80,7 @@ abstract class PayoutSpringTest {
 
 	Actor reader(Actor owner) {
 		String username = "reader-" + owner.merchantId();
-		jdbc.sql("""
+		admin().sql("""
 				insert into api_clients (username, password_hash, merchant_id, can_close)
 				values (:username, :password, :merchant, false)
 				""")
@@ -129,6 +129,42 @@ abstract class PayoutSpringTest {
 			.param("day", day)
 			.query(Long.class)
 			.single();
+	}
+
+	JdbcClient admin() {
+		return JdbcClient.create(new DriverManagerDataSource(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_admin",
+				"payout-admin"));
+	}
+
+	void orderAndRefundCommitted(long merchant, String amount, String fee, String refund, LocalDate day) {
+		try (Connection connection = dataSource.getConnection()) {
+			connection.setAutoCommit(false);
+			long orderId;
+			try (PreparedStatement statement = connection.prepareStatement("""
+					insert into orders (merchant_id, amount, fee, ordered_at) values (?, ?, ?, ?) returning id
+					""")) {
+				statement.setLong(1, merchant);
+				statement.setBigDecimal(2, new BigDecimal(amount));
+				statement.setBigDecimal(3, new BigDecimal(fee));
+				statement.setDate(4, Date.valueOf(day));
+				try (java.sql.ResultSet rows = statement.executeQuery()) {
+					rows.next();
+					orderId = rows.getLong(1);
+				}
+			}
+			try (PreparedStatement statement = connection.prepareStatement("""
+					insert into refunds (order_id, amount, refunded_at) values (?, ?, ?)
+					""")) {
+				statement.setLong(1, orderId);
+				statement.setBigDecimal(2, new BigDecimal(refund));
+				statement.setDate(3, Date.valueOf(day));
+				statement.executeUpdate();
+			}
+			connection.commit();
+		}
+		catch (Exception ex) {
+			throw new IllegalStateException(ex);
+		}
 	}
 
 	void orderCommitted(long merchant, String amount, String fee, LocalDate day) {

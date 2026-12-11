@@ -99,24 +99,35 @@ class PayoutRunTest extends PayoutSpringTest {
 	}
 
 	@Test
-	void saleAndFeeStayTogetherWhenAnOrderArrivesMidClose() throws Exception {
+	void orderAndRefundCommittedDuringCloseStayTogetherOnTheNextPayout() throws Exception {
 		Actor actor = actor("Snapshot", true);
 		long first = order(actor.merchantId(), "100.00", "3.00", LocalDate.of(2026, 1, 10));
-		ledger.setAfterSnapshot(() -> orderCommitted(actor.merchantId(), "50.00", "5.00", LocalDate.of(2026, 1, 11)));
+		ledger.setAfterSales(() -> orderAndRefundCommitted(actor.merchantId(), "50.00", "5.00", "10.00",
+				LocalDate.of(2026, 1, 12)));
 
-		String body = closeOk(actor, "2026-01-01", "2026-02-01");
-		List<Integer> orderIds = JsonPath.read(body, "$.entries[*].orderId");
-		assertThat(orderIds).containsOnly((int) first);
-		assertMoney(body, "$.net", "97.00");
-		Long feeWithoutSale = jdbc.sql("""
-				select count(*) from payout_entries fee
-				where fee.payout_id = :id and fee.kind = 'FEE'
-					and not exists (
-						select 1 from payout_entries sale
-						where sale.payout_id = fee.payout_id and sale.order_id = fee.order_id and sale.kind = 'SALE'
-					)
-				""").param("id", idOf(body)).query(Long.class).single();
-		assertThat(feeWithoutSale).isZero();
+		String january = closeOk(actor, "2026-01-01", "2026-02-01");
+		long januaryId = idOf(january);
+		assertMoney(january, "$.net", "97.00");
+		assertThat(JsonPath.<List<Integer>>read(january, "$.entries[*].orderId")).containsOnly((int) first);
+		assertThat(count("select count(*) from payout_entries where payout_id = :id and kind = 'REFUND'", januaryId))
+			.isZero();
+
+		String february = closeOk(actor, "2026-02-01", "2026-03-01");
+		assertMoney(february, "$.net", "35.00");
+		assertThat(count("select count(*) from payout_entries where payout_id = :id", januaryId)).isEqualTo(2L);
+		assertThat(jdbc.sql("""
+				select count(*) from payout_entries
+				where payout_id = :id and late and kind = 'SALE'
+				""").param("id", idOf(february)).query(Long.class).single()).isEqualTo(1L);
+		assertThat(jdbc.sql("""
+				select count(*) from payout_entries
+				where payout_id = :id and late and kind = 'FEE'
+				""").param("id", idOf(february)).query(Long.class).single()).isEqualTo(1L);
+		assertThat(jdbc.sql("""
+				select count(*) from payout_entries
+				where payout_id = :id and late and kind = 'REFUND'
+				""").param("id", idOf(february)).query(Long.class).single()).isEqualTo(1L);
+		assertThat(new BigDecimal("97.00").add(new BigDecimal("35.00"))).isEqualByComparingTo("132.00");
 	}
 
 	@Test
@@ -303,17 +314,37 @@ class PayoutRunTest extends PayoutSpringTest {
 	void unexpectedFailureRollsThePayoutBack() throws Exception {
 		Actor actor = actor("Boom", true);
 		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 3));
-		ledger.setAfterHeader(() -> {
-			throw new IllegalStateException("synthetic failure");
-		});
-		String body = close(actor, "2026-01-01", "2026-02-01").andExpect(status().isInternalServerError())
-			.andReturn()
-			.getResponse()
-			.getContentAsString();
-		assertThat(body).doesNotContain("synthetic failure").doesNotContain("INSERT").doesNotContain("jdbc:");
-		assertThat(payoutCount(actor.merchantId())).isZero();
-		assertThat(count("select count(*) from payout_entries e join payouts p on p.id = e.payout_id where p.merchant_id = :id",
-				actor.merchantId())).isZero();
+		admin().sql("""
+				create or replace function payout_test_fail_second()
+				returns trigger language plpgsql as $$
+				begin
+					if (select count(*) from payout_entries where payout_id = new.payout_id) >= 1 then
+						raise exception 'second entry rejected' using errcode = '23514';
+					end if;
+					return new;
+				end $$
+				""").update();
+		admin().sql("""
+				create trigger payout_test_fail_second
+				before insert on payout_entries
+				for each row execute function payout_test_fail_second()
+				""").update();
+		try {
+			String body = close(actor, "2026-01-01", "2026-02-01").andExpect(status().isInternalServerError())
+				.andReturn()
+				.getResponse()
+				.getContentAsString();
+			assertThat(body).doesNotContain("second entry rejected").doesNotContain("INSERT").doesNotContain("jdbc:");
+			assertThat(payoutCount(actor.merchantId())).isZero();
+			assertThat(count("""
+					select count(*) from payout_entries e
+					join payouts p on p.id = e.payout_id
+					where p.merchant_id = :id
+					""", actor.merchantId())).isZero();
+		}
+		finally {
+			admin().sql("drop function if exists payout_test_fail_second() cascade").update();
+		}
 	}
 
 	@Test
@@ -335,6 +366,10 @@ class PayoutRunTest extends PayoutSpringTest {
 			.param("id", idOf(closed))
 			.update()).isInstanceOf(DataAccessException.class);
 		assertThat(count("select count(*) from payout_entries where payout_id = :id", idOf(closed))).isEqualTo(before);
+		assertThatThrownBy(() -> jdbc.sql("""
+				insert into api_clients (username, password_hash, merchant_id, can_close)
+				values ('escalation', 'x', :id, true)
+				""").param("id", actor.merchantId()).update()).isInstanceOf(DataAccessException.class);
 		assertThatThrownBy(() -> jdbc.sql("create table escalation_probe (id int)").update()).isInstanceOf(DataAccessException.class);
 		assertThatThrownBy(() -> jdbc.sql("alter role payout_app superuser").update()).isInstanceOf(DataAccessException.class);
 		trace(actor, jdbc.sql("select id from orders where merchant_id = :id limit 1")
@@ -420,9 +455,12 @@ class PayoutRunTest extends PayoutSpringTest {
 				select e.id from payout_entries e where e.order_id = %d
 				""".formatted(tracedOrder));
 		String pagePlan = explain("""
-				select id from payout_entries where payout_id = %d
-				order by order_id, id limit 20
-				""".formatted(idOf(closed)));
+				select id, order_id, refund_id, kind, amount, late
+				from payout_entries
+				where payout_id = %d
+				%s
+				limit 20 offset 0
+				""".formatted(idOf(closed), Ledger.ENTRY_SORT));
 		System.out.println("QUERY_PLAN trace rows=2001\n" + tracePlan);
 		System.out.println("QUERY_PLAN page rows=" + JsonPath.<Integer>read(closed, "$.entryCount") + "\n" + pagePlan);
 		assertThat(tracePlan).contains("payout_entries_by_order");

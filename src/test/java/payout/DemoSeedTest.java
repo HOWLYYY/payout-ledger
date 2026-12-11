@@ -3,11 +3,16 @@ package payout;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -40,7 +45,7 @@ class DemoSeedTest {
 		new DemoSeedPolicy(false).migrate(flyway);
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("9");
+		assertThat(version(flyway)).isEqualTo("10");
 	}
 
 	@Test
@@ -48,8 +53,8 @@ class DemoSeedTest {
 		Flyway flyway = flyway("payout_demo");
 		new DemoSeedPolicy(true).migrate(flyway);
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isEqualTo(1L);
-		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl("payout_demo"), "payout_app",
-				"payout-app")) {
+		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl("payout_demo"), "payout_admin",
+				"payout-admin")) {
 			JdbcClient jdbc = JdbcClient.create(new SingleConnectionDataSource(connection, true));
 			new DemoAccounts(true, jdbc, new BCryptPasswordEncoder()).run(null);
 			assertThat(count(flyway, "select count(*) from api_clients where username = 'harbor' and can_close")).isEqualTo(1L);
@@ -82,7 +87,44 @@ class DemoSeedTest {
 		assertThat(sum(flyway, """
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
 				""")).isEqualByComparingTo("12.34");
-		assertThat(version(flyway)).isEqualTo("9");
+		assertThat(version(flyway)).isEqualTo("10");
+	}
+
+	@Test
+	void twoOrdinaryStartsRecordTheSeedOnce() throws Exception {
+		String database = "payout_race_" + System.nanoTime();
+		try (Connection connection = admin("payout"); Statement statement = connection.createStatement()) {
+			connection.setAutoCommit(true);
+			statement.execute("create database " + database);
+		}
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<?> first = pool.submit(() -> new DemoSeedPolicy(false).migrate(flyway(database)));
+			Future<?> second = pool.submit(() -> new DemoSeedPolicy(false).migrate(flyway(database)));
+			first.get();
+			second.get();
+		}
+		finally {
+			pool.shutdownNow();
+		}
+		Flyway flyway = flyway(database);
+		flyway.validate();
+		assertThat(count(flyway, "select count(*) from flyway_schema_history where version = '2' and success")).isEqualTo(1L);
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
+		assertThat(version(flyway)).isEqualTo("10");
+	}
+
+	@Test
+	void apiContainerDoesNotReceiveTheMigrationPassword() throws Exception {
+		String compose = Files.readString(Path.of("docker-compose.yml"));
+		int app = compose.indexOf("\n  app:");
+		assertThat(app).isPositive();
+		String appBlock = compose.substring(app);
+		assertThat(appBlock).doesNotContain("PAYOUT_FLYWAY_PASSWORD")
+			.doesNotContain("PAYOUT_FLYWAY_USER")
+			.doesNotContain("payout_admin");
+		assertThat(appBlock).contains("PAYOUT_FLYWAY_ENABLED: \"false\"");
+		assertThat(compose).contains("migrate:").contains("service_completed_successfully");
 	}
 
 	private static Flyway flyway(String database) {
