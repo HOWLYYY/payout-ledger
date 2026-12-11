@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
@@ -45,7 +46,7 @@ class DemoSeedTest {
 		new DemoSeedPolicy(false).migrate(flyway);
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("10");
+		assertThat(version(flyway)).isEqualTo("11");
 	}
 
 	@Test
@@ -87,7 +88,7 @@ class DemoSeedTest {
 		assertThat(sum(flyway, """
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
 				""")).isEqualByComparingTo("12.34");
-		assertThat(version(flyway)).isEqualTo("10");
+		assertThat(version(flyway)).isEqualTo("11");
 	}
 
 	@Test
@@ -111,7 +112,38 @@ class DemoSeedTest {
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from flyway_schema_history where version = '2' and success")).isEqualTo(1L);
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("10");
+		assertThat(version(flyway)).isEqualTo("11");
+	}
+
+	@Test
+	void apostropheInTheRolePasswordStaysInsideTheLiteral() throws Exception {
+		String script = Files.readString(Path.of("docker/init-app-role.sh"));
+		assertThat(script).contains("%L").doesNotContain("${PAYOUT_APP_PASSWORD}");
+		String password = "o'reilly";
+		try (Connection connection = admin("payout")) {
+			connection.setAutoCommit(true);
+			String create;
+			try (PreparedStatement format = connection.prepareStatement(
+					"select format('create role payout_quote_probe login password %L', ?)")) {
+				format.setString(1, password);
+				try (ResultSet rows = format.executeQuery()) {
+					rows.next();
+					create = rows.getString(1);
+				}
+			}
+			try (Statement statement = connection.createStatement()) {
+				statement.execute("drop role if exists payout_quote_probe");
+				statement.execute(create);
+			}
+		}
+		try (Connection login = DriverManager.getConnection(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_quote_probe",
+				password)) {
+			assertThat(login.isValid(2)).isTrue();
+		}
+		try (Connection connection = admin("payout"); Statement statement = connection.createStatement()) {
+			connection.setAutoCommit(true);
+			statement.execute("drop role if exists payout_quote_probe");
+		}
 	}
 
 	@Test

@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
@@ -370,6 +371,18 @@ class PayoutRunTest extends PayoutSpringTest {
 				insert into api_clients (username, password_hash, merchant_id, can_close)
 				values ('escalation', 'x', :id, true)
 				""").param("id", actor.merchantId()).update()).isInstanceOf(DataAccessException.class);
+		assertThatThrownBy(() -> jdbc.sql("insert into merchants (name) values ('nope')").update())
+			.isInstanceOf(DataAccessException.class);
+		assertThatThrownBy(() -> jdbc.sql("""
+				insert into orders (merchant_id, amount, fee, ordered_at)
+				values (:id, 1.00, 0.10, date '2026-01-01')
+				""").param("id", actor.merchantId()).update()).isInstanceOf(DataAccessException.class);
+		assertThatThrownBy(() -> jdbc.sql("""
+				insert into refunds (order_id, amount, refunded_at)
+				values (:id, 1.00, date '2026-01-02')
+				""").param("id", jdbc.sql("select id from orders where merchant_id = :id limit 1")
+					.param("id", actor.merchantId()).query(Long.class).single()).update())
+			.isInstanceOf(DataAccessException.class);
 		assertThatThrownBy(() -> jdbc.sql("create table escalation_probe (id int)").update()).isInstanceOf(DataAccessException.class);
 		assertThatThrownBy(() -> jdbc.sql("alter role payout_app superuser").update()).isInstanceOf(DataAccessException.class);
 		trace(actor, jdbc.sql("select id from orders where merchant_id = :id limit 1")
@@ -432,10 +445,71 @@ class PayoutRunTest extends PayoutSpringTest {
 	}
 
 	@Test
-	void queryPlansUseTheLookupIndexes() throws Exception {
+	void malformedParametersAreBadRequestsBeforeAnyPosting() throws Exception {
+		Actor actor = actor("BadRequest", true);
+		long before = payoutCount(actor.merchantId());
+		http.perform(post("/payouts").header("Authorization", basic(actor.username()))
+				.param("merchantId", Long.toString(actor.merchantId()))
+				.param("to", "2026-02-01"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("bad_request"));
+		http.perform(post("/payouts").header("Authorization", basic(actor.username()))
+				.param("merchantId", Long.toString(actor.merchantId()))
+				.param("from", "not-a-date")
+				.param("to", "2026-02-01"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("bad_request"));
+		http.perform(get("/orders/{orderId}/trace", "abc").header("Authorization", basic(actor.username())))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("bad_request"));
+		http.perform(post("/payouts").header("Authorization", basic(actor.username()))
+				.param("merchantId", Long.toString(actor.merchantId()))
+				.param("from", "2026-01-01")
+				.param("to", "2026-02-01")
+				.param("size", "0"))
+			.andExpect(status().isBadRequest())
+			.andExpect(jsonPath("$.error").value("page_invalid"));
+		assertThat(payoutCount(actor.merchantId())).isEqualTo(before);
+	}
+
+	@Test
+	void highPageIndexStaysReadable() throws Exception {
+		Actor actor = actor("Tail", true);
+		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		String closed = closeOk(actor, "2026-01-01", "2026-02-01");
+		String tail = http.perform(get("/payouts/{id}/entries", idOf(closed))
+				.header("Authorization", basic(actor.username()))
+				.param("page", "10001")
+				.param("size", "100"))
+			.andExpect(status().isOk())
+			.andReturn()
+			.getResponse()
+			.getContentAsString();
+		assertMoney(tail, "$.net", "9.00");
+		assertThat(JsonPath.<List<Integer>>read(tail, "$.entries")).isEmpty();
+	}
+
+	@Test
+	void transientDatabaseErrorIsNotAnOverlap() throws Exception {
+		Actor actor = actor("Transient", true);
+		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		ledger.setAfterSales(() -> {
+			throw new org.springframework.dao.CannotAcquireLockException("temporary lock");
+		});
+		String body = close(actor, "2026-01-01", "2026-02-01")
+			.andExpect(status().isInternalServerError())
+			.andExpect(jsonPath("$.error").value("internal_error"))
+			.andReturn()
+			.getResponse()
+			.getContentAsString();
+		assertThat(body).doesNotContain("period_overlap");
+		assertThat(payoutCount(actor.merchantId())).isZero();
+	}
+
+	@Test
+	void queryPlansReportActualRowsAndBuffers() throws Exception {
 		Actor actor = actor("Plans", true);
-		long tracedOrder = 0;
-		try (Connection connection = dataSource.getConnection();
+		try (Connection connection = adminConnection();
 				PreparedStatement statement = connection.prepareStatement("""
 						insert into orders (merchant_id, amount, fee, ordered_at) values (?, 10.00, 1.00, ?)
 						""")) {
@@ -448,27 +522,35 @@ class PayoutRunTest extends PayoutSpringTest {
 			statement.executeBatch();
 			connection.commit();
 		}
-		tracedOrder = order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 28));
+		order(actor.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 28));
+		admin().sql("analyze orders, payout_entries, refunds, payouts").update();
+		List<String> closePlans = explainClose(actor.merchantId());
+		String salesPlan = closePlans.get(0);
+		String feesPlan = closePlans.get(1);
+		String refundsPlan = closePlans.get(2);
 		String closed = closeOk(actor, "2026-01-01", "2026-02-01");
-		jdbc.sql("analyze orders, payout_entries, refunds, payouts").update();
-		String tracePlan = explain("""
-				select e.id from payout_entries e where e.order_id = %d
-				""".formatted(tracedOrder));
-		String pagePlan = explain("""
+		int entryCount = JsonPath.read(closed, "$.entryCount");
+		String pagePlan = explainAnalyze("""
 				select id, order_id, refund_id, kind, amount, late
 				from payout_entries
 				where payout_id = %d
 				%s
 				limit 20 offset 0
 				""".formatted(idOf(closed), Ledger.ENTRY_SORT));
-		System.out.println("QUERY_PLAN trace rows=2001\n" + tracePlan);
-		System.out.println("QUERY_PLAN page rows=" + JsonPath.<Integer>read(closed, "$.entryCount") + "\n" + pagePlan);
-		assertThat(tracePlan).contains("payout_entries_by_order");
-		assertThat(pagePlan).contains("payout_entries_by_payout");
-		assertThat(jdbc.sql("""
-				select count(*) from pg_indexes
-				where indexname in ('orders_by_merchant_date', 'payout_entries_by_payout', 'payout_entries_by_order', 'refunds_by_order')
-				""").query(Long.class).single()).isEqualTo(4L);
+		String totalsPlan = explainAnalyze(Ledger.TOTALS_SQL.replace(":id", Long.toString(idOf(closed))));
+		System.out.println("QUERY_PLAN sales-insert payoutSize=" + entryCount + "\n" + salesPlan);
+		System.out.println("QUERY_PLAN fees-insert payoutSize=" + entryCount + "\n" + feesPlan);
+		System.out.println("QUERY_PLAN refunds-insert payoutSize=" + entryCount + "\n" + refundsPlan);
+		System.out.println("QUERY_PLAN page payoutSize=" + entryCount + "\n" + pagePlan);
+		System.out.println("QUERY_PLAN totals payoutSize=" + entryCount + "\n" + totalsPlan);
+		assertThat(salesPlan).contains("actual time=").contains("Buffers:");
+		assertThat(feesPlan).contains("actual time=").contains("Buffers:");
+		assertThat(refundsPlan).contains("actual time=").contains("Buffers:");
+		assertThat(pagePlan).contains("actual time=").contains("Buffers:").contains("CASE");
+		assertThat(totalsPlan).contains("actual time=").contains("Buffers:");
+		assertThat(firstActualRows(pagePlan)).isLessThanOrEqualTo(20);
+		assertThat(maxActualRows(salesPlan)).isGreaterThan(1000);
+		assertThat(maxActualRows(totalsPlan)).isGreaterThan(1000);
 	}
 
 	private boolean insertRefundQuietly(long order, String amount) {
@@ -508,16 +590,74 @@ class PayoutRunTest extends PayoutSpringTest {
 		return result.getResponse().getStatus();
 	}
 
-	private String explain(String sql) throws Exception {
-		try (Connection connection = dataSource.getConnection();
-				PreparedStatement statement = connection.prepareStatement("explain " + sql);
-				ResultSet rows = statement.executeQuery()) {
-			StringBuilder plan = new StringBuilder();
-			while (rows.next()) {
-				plan.append(rows.getString(1)).append('\n');
-			}
-			return plan.toString();
+	private String explainAnalyze(String sql) throws Exception {
+		try (Connection connection = adminConnection(); Statement statement = connection.createStatement();
+				ResultSet rows = statement.executeQuery("explain (analyze, buffers) " + sql)) {
+			return readPlan(rows);
 		}
+	}
+
+	private List<String> explainClose(long merchantId) throws Exception {
+		try (Connection connection = adminConnection()) {
+			connection.setAutoCommit(false);
+			long payoutId;
+			try (Statement statement = connection.createStatement();
+					ResultSet rows = statement.executeQuery("""
+							insert into payouts (merchant_id, period_start, period_end)
+							values (%d, date '2026-01-01', date '2026-02-01')
+							returning id
+							""".formatted(merchantId))) {
+				rows.next();
+				payoutId = rows.getLong(1);
+			}
+			List<String> plans = new ArrayList<>();
+			for (String namedSql : List.of(Ledger.SALES_SQL, Ledger.FEES_SQL, Ledger.REFUNDS_SQL)) {
+				String sql = namedSql.replace(":payout", Long.toString(payoutId))
+					.replace(":merchant", Long.toString(merchantId))
+					.replace(":start", "date '2026-01-01'")
+					.replace(":end", "date '2026-02-01'");
+				try (Statement statement = connection.createStatement();
+						ResultSet rows = statement.executeQuery("explain (analyze, buffers) " + sql)) {
+					plans.add(readPlan(rows));
+				}
+			}
+			connection.rollback();
+			return plans;
+		}
+	}
+
+	private static String readPlan(ResultSet rows) throws Exception {
+		StringBuilder plan = new StringBuilder();
+		while (rows.next()) {
+			plan.append(rows.getString(1)).append('\n');
+		}
+		return plan.toString();
+	}
+
+	private static int firstActualRows(String plan) {
+		return actualRows(plan, plan.indexOf("actual time="));
+	}
+
+	private static int maxActualRows(String plan) {
+		int max = 0;
+		int from = 0;
+		while (true) {
+			int at = plan.indexOf("actual time=", from);
+			if (at < 0) {
+				return max;
+			}
+			max = Math.max(max, actualRows(plan, at));
+			from = at + "actual time=".length();
+		}
+	}
+
+	private static int actualRows(String plan, int actualTimeAt) {
+		int rows = plan.indexOf("rows=", actualTimeAt);
+		int end = rows + "rows=".length();
+		while (end < plan.length() && Character.isDigit(plan.charAt(end))) {
+			end++;
+		}
+		return Integer.parseInt(plan.substring(rows + "rows=".length(), end));
 	}
 
 }

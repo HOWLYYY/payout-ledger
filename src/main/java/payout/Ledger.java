@@ -59,6 +59,44 @@ class Ledger {
 				)
 			""";
 
+	static final String SALES_SQL = """
+			insert into payout_entries (payout_id, order_id, kind, amount, late)
+			select :payout, o.id, 'SALE', o.amount, (o.ordered_at < cast(:start as date))
+			""" + OPEN_ORDERS;
+
+	static final String FEES_SQL = """
+			insert into payout_entries (payout_id, order_id, kind, amount, late)
+			select e.payout_id, e.order_id, 'FEE', -o.fee, e.late
+			from payout_entries e
+			join orders o on o.id = e.order_id
+			where e.payout_id = :payout and e.kind = 'SALE' and o.fee > 0
+			""";
+
+	static final String REFUNDS_SQL = """
+			insert into payout_entries (payout_id, order_id, refund_id, kind, amount, late)
+			select :payout, r.order_id, r.id, 'REFUND', -r.amount, (r.refunded_at < cast(:start as date))
+			from refunds r
+			join orders o on o.id = r.order_id
+			where o.merchant_id = :merchant
+				and r.refunded_at < :end
+				and not exists (select 1 from payout_entries e where e.refund_id = r.id)
+				and (
+					r.refunded_at >= :start
+					or exists (
+						select 1 from payouts p
+						where p.merchant_id = :merchant
+							and p.period_start <= r.refunded_at
+							and r.refunded_at < p.period_end
+					)
+				)
+			""";
+
+	static final String TOTALS_SQL = """
+			select coalesce(sum(amount), 0), count(*)
+			from payout_entries
+			where payout_id = :id
+			""";
+
 	private final AtomicReference<Runnable> afterSales = new AtomicReference<>();
 
 	Ledger(JdbcClient jdbc, PlatformTransactionManager transactions, Clock clock) {
@@ -77,6 +115,7 @@ class Ledger {
 		if (!client.canClose()) {
 			throw new ApiException(HttpStatus.FORBIDDEN, "forbidden");
 		}
+		checkPage(page, size);
 		checkPeriod(from, to);
 		if (!merchantExists(merchantId)) {
 			throw new ApiException(HttpStatus.NOT_FOUND, "unknown_merchant");
@@ -95,12 +134,12 @@ class Ledger {
 			return recover(merchantId, from, to, page, size, ex);
 		}
 		catch (TransientDataAccessException ex) {
-			log.warn("payout close hit a serialization conflict merchant={} from={} to={}", merchantId, from, to);
+			log.error("payout close hit a transient database error merchant={} from={} to={}", merchantId, from, to, ex);
 			PayoutView winner = find(merchantId, from, to, page, size);
 			if (winner != null) {
 				return winner;
 			}
-			throw new ApiException(HttpStatus.CONFLICT, "period_overlap");
+			throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error");
 		}
 		PayoutView winner = find(merchantId, from, to, page, size);
 		if (winner == null) {
@@ -198,7 +237,7 @@ class Ledger {
 	}
 
 	private static void checkPage(int page, int size) {
-		if (page < 0 || page > 10_000 || size < 1 || size > MAX_PAGE_SIZE) {
+		if (page < 0 || size < 1 || size > MAX_PAGE_SIZE) {
 			throw new ApiException(HttpStatus.BAD_REQUEST, "page_invalid");
 		}
 	}
@@ -227,43 +266,15 @@ class Ledger {
 			return null;
 		}
 		long payoutId = id.get();
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, kind, amount, late)
-				select :payout, o.id, 'SALE', o.amount, (o.ordered_at < cast(:start as date))
-				""" + OPEN_ORDERS)
+		jdbc.sql(SALES_SQL)
 			.param("payout", payoutId)
 			.param("merchant", merchantId)
 			.param("start", from)
 			.param("end", to)
 			.update();
 		fire(afterSales);
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, kind, amount, late)
-				select e.payout_id, e.order_id, 'FEE', -o.fee, e.late
-				from payout_entries e
-				join orders o on o.id = e.order_id
-				where e.payout_id = :payout and e.kind = 'SALE' and o.fee > 0
-				""")
-			.param("payout", payoutId)
-			.update();
-		jdbc.sql("""
-				insert into payout_entries (payout_id, order_id, refund_id, kind, amount, late)
-				select :payout, r.order_id, r.id, 'REFUND', -r.amount, (r.refunded_at < cast(:start as date))
-				from refunds r
-				join orders o on o.id = r.order_id
-				where o.merchant_id = :merchant
-					and r.refunded_at < :end
-					and not exists (select 1 from payout_entries e where e.refund_id = r.id)
-					and (
-						r.refunded_at >= :start
-						or exists (
-							select 1 from payouts p
-							where p.merchant_id = :merchant
-								and p.period_start <= r.refunded_at
-								and r.refunded_at < p.period_end
-						)
-					)
-				""")
+		jdbc.sql(FEES_SQL).param("payout", payoutId).update();
+		jdbc.sql(REFUNDS_SQL)
 			.param("payout", payoutId)
 			.param("merchant", merchantId)
 			.param("start", from)
