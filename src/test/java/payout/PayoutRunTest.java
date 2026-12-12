@@ -536,8 +536,9 @@ class PayoutRunTest extends PayoutSpringTest {
 		order(small.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
 		long smallPayout = idOf(closeOk(small, "2026-01-01", "2026-02-01"));
 		Actor medium = actor("PlansMedium", true);
-		order(medium.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
+		long mediumOrder = order(medium.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
 		order(medium.merchantId(), "20.00", "2.00", LocalDate.of(2026, 1, 5));
+		refund(mediumOrder, "3.00", LocalDate.of(2026, 1, 20));
 		long mediumPayout = idOf(closeOk(medium, "2026-01-01", "2026-02-01"));
 		Actor actor = actor("Plans", true);
 		try (Connection connection = loaderConnection();
@@ -560,6 +561,7 @@ class PayoutRunTest extends PayoutSpringTest {
 		String feesPlan = closePlans.get(1);
 		String refundsPlan = closePlans.get(2);
 		String closed = closeOk(actor, "2026-01-01", "2026-02-01");
+		admin().sql("analyze orders, payout_entries, refunds, payouts").update();
 		int entryCount = JsonPath.read(closed, "$.entryCount");
 		String pagePlan = explainAnalyze("""
 				select id, order_id, refund_id, kind, amount, late
@@ -576,7 +578,7 @@ class PayoutRunTest extends PayoutSpringTest {
 		System.out.println("QUERY_PLAN refunds-insert knownLargeEntries=" + entryCount + "\n" + refundsPlan);
 		System.out.println("QUERY_PLAN page knownLargeEntries=" + entryCount + "\n" + pagePlan);
 		System.out.println("QUERY_PLAN head knownSmallEntries=2\n" + smallHead);
-		System.out.println("QUERY_PLAN head knownMediumEntries=4\n" + mediumHead);
+		System.out.println("QUERY_PLAN head knownMediumEntries=5\n" + mediumHead);
 		System.out.println("QUERY_PLAN head knownLargeEntries=" + entryCount + "\n" + totalsPlan);
 		assertThat(salesPlan).contains("actual time=").contains("Buffers:");
 		assertThat(feesPlan).contains("actual time=").contains("Buffers:");
@@ -586,8 +588,9 @@ class PayoutRunTest extends PayoutSpringTest {
 		assertThat(firstActualRows(pagePlan)).isLessThanOrEqualTo(20);
 		assertThat(maxActualRows(salesPlan)).isGreaterThan(1000);
 		assertThat(maxActualRows(smallHead)).isEqualTo(2);
-		assertThat(maxActualRows(mediumHead)).isEqualTo(4);
+		assertThat(maxActualRows(mediumHead)).isEqualTo(5);
 		assertThat(maxActualRows(totalsPlan)).isEqualTo(entryCount);
+		assertThat(plannedRows(totalsPlan, "payout_entries e ")).isGreaterThan(2);
 	}
 
 	private void assertInsufficientPrivilege(org.assertj.core.api.ThrowableAssert.ThrowingCallable call) {
@@ -684,6 +687,20 @@ class PayoutRunTest extends PayoutSpringTest {
 			plan.append(rows.getString(1)).append('\n');
 		}
 		return plan.toString();
+	}
+
+	private static int plannedRows(String plan, String linePart) {
+		for (String line : plan.split("\n")) {
+			if (line.contains(linePart) && line.contains("(cost=")) {
+				int rows = line.indexOf("rows=");
+				int end = rows + "rows=".length();
+				while (end < line.length() && Character.isDigit(line.charAt(end))) {
+					end++;
+				}
+				return Integer.parseInt(line.substring(rows + "rows=".length(), end));
+			}
+		}
+		throw new AssertionError(linePart);
 	}
 
 	private static int firstActualRows(String plan) {

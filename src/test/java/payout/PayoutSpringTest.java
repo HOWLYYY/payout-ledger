@@ -131,32 +131,19 @@ abstract class PayoutSpringTest {
 			.single();
 	}
 
-	private volatile boolean loaderReady;
-
 	JdbcClient admin() {
 		return JdbcClient.create(new DriverManagerDataSource(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_admin",
 				"payout-admin"));
 	}
 
 	JdbcClient loader() {
-		ensureLoader();
 		return JdbcClient.create(new DriverManagerDataSource(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_loader",
 				"payout-loader"));
 	}
 
 	Connection loaderConnection() throws java.sql.SQLException {
-		ensureLoader();
 		return java.sql.DriverManager.getConnection(PostgresSupport.POSTGRES.getJdbcUrl(), "payout_loader",
 				"payout-loader");
-	}
-
-	private void ensureLoader() {
-		if (loaderReady) {
-			return;
-		}
-		admin().sql("grant select, insert on merchants, orders, refunds to payout_loader").update();
-		admin().sql("grant usage, select on merchants_id_seq, orders_id_seq, refunds_id_seq to payout_loader").update();
-		loaderReady = true;
 	}
 
 	void orderAndRefundCommitted(long merchant, String amount, String fee, String refund, LocalDate day) {

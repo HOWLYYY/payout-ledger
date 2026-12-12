@@ -1,6 +1,7 @@
 package payout;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -9,6 +10,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -46,7 +48,29 @@ class DemoSeedTest {
 		new DemoSeedPolicy(false).migrate(flyway);
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("11");
+		assertThat(version(flyway)).isEqualTo("12");
+	}
+
+	@Test
+	void loaderCanInsertSourceRowsAndCannotPostAPayout() throws Exception {
+		Flyway flyway = flyway("payout_ordinary");
+		new DemoSeedPolicy(false).migrate(flyway);
+		assertThat(count(flyway, "select count(*) from pg_roles where rolname = 'payout_loader'")).isEqualTo(1L);
+		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl("payout_ordinary"),
+				"payout_loader", "payout-loader")) {
+			connection.setAutoCommit(true);
+			try (Statement statement = connection.createStatement()) {
+				statement.execute("insert into merchants (name) values ('Loaded')");
+				SQLException payout = assertThrows(SQLException.class, () -> statement.execute("""
+						insert into payouts (merchant_id, period_start, period_end)
+						values (1, date '2026-01-01', date '2026-02-01')
+						"""));
+				assertThat(payout.getSQLState()).isEqualTo("42501");
+				SQLException table = assertThrows(SQLException.class,
+						() -> statement.execute("create table loader_probe (id int)"));
+				assertThat(table.getSQLState()).isEqualTo("42501");
+			}
+		}
 	}
 
 	@Test
@@ -88,7 +112,7 @@ class DemoSeedTest {
 		assertThat(sum(flyway, """
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
 				""")).isEqualByComparingTo("12.34");
-		assertThat(version(flyway)).isEqualTo("11");
+		assertThat(version(flyway)).isEqualTo("12");
 	}
 
 	@Test
@@ -112,7 +136,7 @@ class DemoSeedTest {
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from flyway_schema_history where version = '2' and success")).isEqualTo(1L);
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("11");
+		assertThat(version(flyway)).isEqualTo("12");
 	}
 
 	@Test
