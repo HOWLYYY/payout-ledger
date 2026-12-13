@@ -118,7 +118,8 @@ Errors use the same JSON shape as `{"status":409,"error":"period_overlap"}`.
 - **Idempotent closing.** A unique key on merchant and period boundaries identifies a retry. A PostgreSQL exclusion constraint rejects different overlapping periods for that merchant, including empty periods. Adjacent months are valid.
 - **One snapshot per payout.** [Ledger.java](src/main/java/payout/Ledger.java) writes the header and entries in a single `REPEATABLE READ` transaction. PostgreSQL inserts sales in bulk and derives fees from the sales just posted. If a later insert fails, the entire payout rolls back.
 - **Late arrivals.** An unposted event dated inside a previously closed period appears in the next eligible payout with `late: true`. The original statement stays intact. A February refund for a January sale is on time when the refund itself is dated in February.
-- **Partial refunds.** The database locks the order row before checking the cumulative refund amount. Each refund keeps a separate ID, so two refunds of the same amount remain distinguishable.
+- **Out-of-order closes.** A refund can post with its sale or after it. If you close February before January in the demo, February stays at 0.00. Closing January posts 320.50. Closing March then posts the deferred refund of −40.00 once with `late: true`. Without a later eligible close, the refund remains pending.
+- **Partial refunds.** The database locks the order row and checks that the refund date is on or after the order date and that cumulative refunds stay within the sale amount. Each refund keeps a separate ID, so two refunds of the same amount remain distinguishable.
 
 ### Data model
 
@@ -188,7 +189,9 @@ The API receives only its own database credentials. It cannot change or delete p
 <details>
 <summary>Upgrading an existing database</summary>
 
-For V11, migrate to V12 and run the role setup script in the database container with the intended app and loader passwords configured.
+V13 stops if a refund predates its order. It reports the affected IDs and leaves the data unchanged. Verify the dates against the source, correct invalid records and rerun the migration. Previously closed payouts remain unchanged.
+
+For V11, migrate through V12 to V13 and run the role setup script in the database container with the intended app and loader passwords configured.
 
 ```bash
 docker compose exec db /docker-entrypoint-initdb.d/01-init-app-role.sh

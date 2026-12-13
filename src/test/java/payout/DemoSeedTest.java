@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -30,7 +31,7 @@ class DemoSeedTest {
 	static void databases() throws Exception {
 		try (Connection connection = admin("payout"); Statement statement = connection.createStatement()) {
 			connection.setAutoCommit(true);
-			for (String name : List.of("payout_ordinary", "payout_demo", "payout_upgrade", "payout_v11")) {
+			for (String name : List.of("payout_ordinary", "payout_demo", "payout_upgrade", "payout_v11", "payout_v12")) {
 				boolean exists;
 				try (ResultSet existing = statement.executeQuery("select 1 from pg_database where datname = '" + name + "'")) {
 					exists = existing.next();
@@ -48,7 +49,7 @@ class DemoSeedTest {
 		new DemoSeedPolicy(false).migrate(flyway);
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("12");
+		assertThat(version(flyway)).isEqualTo("13");
 	}
 
 	@Test
@@ -100,7 +101,7 @@ class DemoSeedTest {
 		assertThat(sum(flyway, """
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
 				""")).isEqualByComparingTo("12.34");
-		assertThat(version(flyway)).isEqualTo("12");
+		assertThat(version(flyway)).isEqualTo("13");
 		assertLoaderWritesSourceRowsOnly("payout_upgrade");
 	}
 
@@ -124,12 +125,32 @@ class DemoSeedTest {
 		Flyway flyway = flyway("payout_v11");
 		new DemoSeedPolicy(false).migrate(flyway);
 		flyway.validate();
-		assertThat(version(flyway)).isEqualTo("12");
+		assertThat(version(flyway)).isEqualTo("13");
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Kept From V11'")).isEqualTo(1L);
 		assertThat(sum(flyway, """
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Kept From V11'
 				""")).isEqualByComparingTo("12.34");
 		assertLoaderWritesSourceRowsOnly("payout_v11");
+	}
+
+	@Test
+	void upgradeFromV12StopsOnAnEarlyRefundAndCanBeRetried() throws Exception {
+		Flyway flyway = flyway("payout_v12");
+		Flyway.configure().configuration(flyway.getConfiguration()).target("12").load().migrate();
+		try (Connection connection = admin("payout_v12"); Statement statement = connection.createStatement()) {
+			statement.execute("update refunds set refunded_at = date '2026-01-11' where id = 1");
+			FlywayException failure = assertThrows(FlywayException.class, flyway::migrate);
+			assertThat(failure).hasStackTraceContaining("refund 1 predates order 1");
+			assertThat(version(flyway)).isEqualTo("12");
+			assertThat(statement.executeUpdate("""
+					update refunds set refunded_at = date '2026-02-04'
+					where id = 1 and refunded_at = date '2026-01-11'
+					""")).isOne();
+		}
+		flyway.migrate();
+		flyway.validate();
+		assertThat(version(flyway)).isEqualTo("13");
+		assertThat(count(flyway, "select count(*) from refunds where id = 1 and refunded_at = date '2026-02-04'")).isOne();
 	}
 
 	@Test
@@ -153,7 +174,7 @@ class DemoSeedTest {
 		flyway.validate();
 		assertThat(count(flyway, "select count(*) from flyway_schema_history where version = '2' and success")).isEqualTo(1L);
 		assertThat(count(flyway, "select count(*) from merchants where name = 'Harbor Goods'")).isZero();
-		assertThat(version(flyway)).isEqualTo("12");
+		assertThat(version(flyway)).isEqualTo("13");
 	}
 
 	@Test

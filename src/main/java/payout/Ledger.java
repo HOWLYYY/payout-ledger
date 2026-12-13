@@ -79,6 +79,9 @@ class Ledger {
 			join orders o on o.id = r.order_id
 			where o.merchant_id = :merchant
 				and r.refunded_at < :end
+				and exists (
+					select 1 from payout_entries e where e.order_id = r.order_id and e.kind = 'SALE'
+				)
 				and not exists (select 1 from payout_entries e where e.refund_id = r.id)
 				and (
 					r.refunded_at >= :start

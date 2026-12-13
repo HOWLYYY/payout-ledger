@@ -66,6 +66,42 @@ class PayoutRunTest extends PayoutSpringTest {
 	}
 
 	@Test
+	void closingFebruaryFirstDefersTheRefundUntilAfterTheJanuarySale() throws Exception {
+		Actor actor = actor("Out of order", true);
+		long order = order(actor.merchantId(), "250.00", "7.50", LocalDate.of(2026, 1, 12));
+		long refund = refundId(order, "40.00", LocalDate.of(2026, 2, 4));
+
+		String february = closeOk(actor, "2026-02-01", "2026-03-01");
+		assertMoney(february, "$.net", "0.00");
+		assertThat(JsonPath.<Integer>read(february, "$.entryCount")).isZero();
+		String january = closeOk(actor, "2026-01-01", "2026-02-01");
+		assertMoney(january, "$.net", "242.50");
+		assertThat(closeOk(actor, "2026-02-01", "2026-03-01")).isEqualTo(february);
+
+		String march = closeOk(actor, "2026-03-01", "2026-04-01");
+		assertMoney(march, "$.net", "-40.00");
+		assertThat(JsonPath.<List<Boolean>>read(march, "$.entries[*].late")).containsExactly(true);
+		assertThat(JsonPath.<Number>read(march, "$.entries[0].refundId").longValue()).isEqualTo(refund);
+		assertThat(closeOk(actor, "2026-03-01", "2026-04-01")).isEqualTo(march);
+		assertMoney(closeOk(actor, "2026-04-01", "2026-05-01"), "$.net", "0.00");
+	}
+
+	@Test
+	void refundCanMatchTheOrderDateButCannotPrecedeIt() throws Exception {
+		Actor actor = actor("Refund dates", true);
+		LocalDate day = LocalDate.of(2026, 1, 12);
+		long order = order(actor.merchantId(), "50.00", "1.00", day);
+		assertThatThrownBy(() -> refund(order, "5.00", day.minusDays(1)))
+			.isInstanceOf(DataIntegrityViolationException.class);
+		refund(order, "5.00", day);
+		assertThatThrownBy(() -> admin().sql("update refunds set refunded_at = refunded_at - 1 where order_id = :id")
+			.param("id", order).update()).isInstanceOf(DataIntegrityViolationException.class);
+		assertThatThrownBy(() -> admin().sql("update orders set ordered_at = ordered_at + 1 where id = :id")
+			.param("id", order).update()).isInstanceOf(DataIntegrityViolationException.class);
+		assertMoney(closeOk(actor, "2026-01-01", "2026-02-01"), "$.net", "44.00");
+	}
+
+	@Test
 	void anonymousAndForeignClientsCannotTouchAnotherMerchant() throws Exception {
 		Actor owner = actor("Owner", true);
 		Actor other = actor("Other", true);

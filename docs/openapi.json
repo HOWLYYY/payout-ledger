@@ -193,7 +193,7 @@
             }
           }
         },
-        "description": "Requires closing permission. The start date is inclusive and the end date is exclusive (Europe/Berlin). Close up to 366 completed days. Repeating the same period returns the original payout."
+        "description": "Requires closing permission. The start date is inclusive and the end date is exclusive (Europe/Berlin). Close up to 366 completed days. Repeating the same period returns the original payout. A refund can post with its sale or after it. If the sale is missing, the refund waits for an eligible later payout."
       }
     },
     "/payouts/{id}/entries": {
