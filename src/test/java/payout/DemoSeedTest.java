@@ -30,7 +30,7 @@ class DemoSeedTest {
 	static void databases() throws Exception {
 		try (Connection connection = admin("payout"); Statement statement = connection.createStatement()) {
 			connection.setAutoCommit(true);
-			for (String name : List.of("payout_ordinary", "payout_demo", "payout_upgrade")) {
+			for (String name : List.of("payout_ordinary", "payout_demo", "payout_upgrade", "payout_v11")) {
 				boolean exists;
 				try (ResultSet existing = statement.executeQuery("select 1 from pg_database where datname = '" + name + "'")) {
 					exists = existing.next();
@@ -53,24 +53,12 @@ class DemoSeedTest {
 
 	@Test
 	void loaderCanInsertSourceRowsAndCannotPostAPayout() throws Exception {
+		String migration = Files.readString(Path.of("src/main/resources/db/migration/V12__loader.sql"));
+		assertThat(migration.toLowerCase()).doesNotContain("password");
 		Flyway flyway = flyway("payout_ordinary");
 		new DemoSeedPolicy(false).migrate(flyway);
 		assertThat(count(flyway, "select count(*) from pg_roles where rolname = 'payout_loader'")).isEqualTo(1L);
-		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl("payout_ordinary"),
-				"payout_loader", "payout-loader")) {
-			connection.setAutoCommit(true);
-			try (Statement statement = connection.createStatement()) {
-				statement.execute("insert into merchants (name) values ('Loaded')");
-				SQLException payout = assertThrows(SQLException.class, () -> statement.execute("""
-						insert into payouts (merchant_id, period_start, period_end)
-						values (1, date '2026-01-01', date '2026-02-01')
-						"""));
-				assertThat(payout.getSQLState()).isEqualTo("42501");
-				SQLException table = assertThrows(SQLException.class,
-						() -> statement.execute("create table loader_probe (id int)"));
-				assertThat(table.getSQLState()).isEqualTo("42501");
-			}
-		}
+		assertLoaderWritesSourceRowsOnly("payout_ordinary");
 	}
 
 	@Test
@@ -113,6 +101,35 @@ class DemoSeedTest {
 				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Not Demo'
 				""")).isEqualByComparingTo("12.34");
 		assertThat(version(flyway)).isEqualTo("12");
+		assertLoaderWritesSourceRowsOnly("payout_upgrade");
+	}
+
+	@Test
+	void upgradeFromV11KeepsSourceRowsAndEnablesLoader() throws Exception {
+		Flyway baseline = Flyway.configure()
+			.dataSource(PostgresSupport.databaseUrl("payout_v11"), "payout_admin", "payout-admin")
+			.locations("classpath:db/migration")
+			.target("11")
+			.load();
+		baseline.migrate();
+		assertThat(version(baseline)).isEqualTo("11");
+		try (Connection connection = admin("payout_v11"); Statement statement = connection.createStatement()) {
+			connection.setAutoCommit(true);
+			statement.execute("insert into merchants (name) values ('Kept From V11')");
+			statement.execute("""
+					insert into orders (merchant_id, amount, fee, ordered_at)
+					select id, 12.34, 0.10, date '2024-05-05' from merchants where name = 'Kept From V11'
+					""");
+		}
+		Flyway flyway = flyway("payout_v11");
+		new DemoSeedPolicy(false).migrate(flyway);
+		flyway.validate();
+		assertThat(version(flyway)).isEqualTo("12");
+		assertThat(count(flyway, "select count(*) from merchants where name = 'Kept From V11'")).isEqualTo(1L);
+		assertThat(sum(flyway, """
+				select amount from orders o join merchants m on m.id = o.merchant_id where m.name = 'Kept From V11'
+				""")).isEqualByComparingTo("12.34");
+		assertLoaderWritesSourceRowsOnly("payout_v11");
 	}
 
 	@Test
@@ -142,7 +159,8 @@ class DemoSeedTest {
 	@Test
 	void apostropheInTheRolePasswordStaysInsideTheLiteral() throws Exception {
 		String script = Files.readString(Path.of("docker/init-app-role.sh"));
-		assertThat(script).contains("%L").doesNotContain("${PAYOUT_APP_PASSWORD}");
+		assertThat(script).contains("%L").contains("payout_loader").doesNotContain("${PAYOUT_APP_PASSWORD}")
+			.doesNotContain("${PAYOUT_LOADER_PASSWORD}");
 		String password = "o'reilly";
 		try (Connection connection = admin("payout")) {
 			connection.setAutoCommit(true);
@@ -178,9 +196,59 @@ class DemoSeedTest {
 		String appBlock = compose.substring(app);
 		assertThat(appBlock).doesNotContain("PAYOUT_FLYWAY_PASSWORD")
 			.doesNotContain("PAYOUT_FLYWAY_USER")
-			.doesNotContain("payout_admin");
+			.doesNotContain("payout_admin")
+			.doesNotContain("PAYOUT_LOADER_PASSWORD");
 		assertThat(appBlock).contains("PAYOUT_FLYWAY_ENABLED: \"false\"");
 		assertThat(compose).contains("migrate:").contains("service_completed_successfully");
+	}
+
+	private static void assertLoaderWritesSourceRowsOnly(String database) throws Exception {
+		try (Connection connection = DriverManager.getConnection(PostgresSupport.databaseUrl(database), "payout_loader",
+				"payout-loader")) {
+			connection.setAutoCommit(true);
+			try (Statement statement = connection.createStatement()) {
+				long merchant;
+				try (ResultSet rows = statement.executeQuery("insert into merchants (name) values ('Loaded') returning id")) {
+					rows.next();
+					merchant = rows.getLong(1);
+				}
+				long order;
+				try (ResultSet rows = statement.executeQuery("""
+						insert into orders (merchant_id, amount, fee, ordered_at)
+						values (%d, 10.00, 1.00, date '2026-01-04')
+						returning id
+						""".formatted(merchant))) {
+					rows.next();
+					order = rows.getLong(1);
+				}
+				statement.execute("""
+						insert into refunds (order_id, amount, refunded_at)
+						values (%d, 1.00, date '2026-01-05')
+						""".formatted(order));
+				assertSqlState("42501", () -> statement.execute("""
+						insert into api_clients (username, password_hash, merchant_id, can_close)
+						values ('escalation', 'x', %d, true)
+						""".formatted(merchant)));
+				assertSqlState("42501", () -> statement.execute("""
+						insert into payouts (merchant_id, period_start, period_end)
+						values (%d, date '2026-01-01', date '2026-02-01')
+						""".formatted(merchant)));
+				assertSqlState("42501", () -> statement.execute("""
+						insert into payout_entries (payout_id, order_id, kind, amount)
+						values (1, %d, 'SALE', 10.00)
+						""".formatted(order)));
+			}
+		}
+	}
+
+	private static void assertSqlState(String expected, ThrowingSql action) {
+		SQLException error = assertThrows(SQLException.class, action::run);
+		assertThat(error.getSQLState()).isEqualTo(expected);
+	}
+
+	@FunctionalInterface
+	private interface ThrowingSql {
+		void run() throws SQLException;
 	}
 
 	private static Flyway flyway(String database) {

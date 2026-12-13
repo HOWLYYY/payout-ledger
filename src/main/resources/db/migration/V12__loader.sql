@@ -1,7 +1,8 @@
+-- Source rows are loaded by payout_loader. Login is configured outside this file.
 do $$
 begin
 	if not exists (select 1 from pg_roles where rolname = 'payout_loader') then
-		create role payout_loader login nosuperuser nocreatedb nocreaterole password 'payout-loader';
+		create role payout_loader nologin nosuperuser nocreatedb nocreaterole;
 	end if;
 end $$;
 

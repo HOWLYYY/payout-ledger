@@ -534,12 +534,18 @@ class PayoutRunTest extends PayoutSpringTest {
 	void queryPlansReportActualRowsAndBuffers() throws Exception {
 		Actor small = actor("PlansSmall", true);
 		order(small.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
-		long smallPayout = idOf(closeOk(small, "2026-01-01", "2026-02-01"));
+		String smallClosed = closeOk(small, "2026-01-01", "2026-02-01");
+		assertMoney(smallClosed, "$.net", "9.00");
+		assertThat(JsonPath.<Integer>read(smallClosed, "$.entryCount")).isEqualTo(2);
+		long smallPayout = idOf(smallClosed);
 		Actor medium = actor("PlansMedium", true);
 		long mediumOrder = order(medium.merchantId(), "10.00", "1.00", LocalDate.of(2026, 1, 4));
 		order(medium.merchantId(), "20.00", "2.00", LocalDate.of(2026, 1, 5));
 		refund(mediumOrder, "3.00", LocalDate.of(2026, 1, 20));
-		long mediumPayout = idOf(closeOk(medium, "2026-01-01", "2026-02-01"));
+		String mediumClosed = closeOk(medium, "2026-01-01", "2026-02-01");
+		assertMoney(mediumClosed, "$.net", "24.00");
+		assertThat(JsonPath.<Integer>read(mediumClosed, "$.entryCount")).isEqualTo(5);
+		long mediumPayout = idOf(mediumClosed);
 		Actor actor = actor("Plans", true);
 		try (Connection connection = loaderConnection();
 				PreparedStatement statement = connection.prepareStatement("""

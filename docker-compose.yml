@@ -6,6 +6,7 @@ services:
       POSTGRES_PASSWORD: ${PAYOUT_FLYWAY_PASSWORD:-payout-admin}
       POSTGRES_DB: payout
       PAYOUT_APP_PASSWORD: ${PAYOUT_APP_PASSWORD:-payout-app}
+      PAYOUT_LOADER_PASSWORD: ${PAYOUT_LOADER_PASSWORD:-payout-loader}
     volumes:
       - ./docker/init-app-role.sh:/docker-entrypoint-initdb.d/01-init-app-role.sh:ro
     healthcheck:
