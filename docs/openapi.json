@@ -1,0 +1,658 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Merchant payouts",
+    "version": "1.0",
+    "description": "Explore a January sale and its February refund. Open an operation to see a response from the Harbor Goods demo. Requests require HTTP Basic authentication on the local server. This reference is read-only."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:8080",
+      "description": "Local Docker Compose demo"
+    }
+  ],
+  "paths": {
+    "/payouts": {
+      "post": {
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "Close a payout period",
+        "operationId": "run",
+        "parameters": [
+          {
+            "name": "merchantId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "example": 1
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            },
+            "example": "2026-02-01"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            },
+            "example": "2026-03-01"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0,
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "example": 0
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "minimum": 1,
+              "maximum": 100
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "February payout for Harbor Goods",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayoutView"
+                },
+                "example": {
+                  "id": 2,
+                  "merchantId": 1,
+                  "periodStart": "2026-02-01",
+                  "periodEnd": "2026-03-01",
+                  "net": -40.0,
+                  "entryCount": 1,
+                  "page": 0,
+                  "size": 20,
+                  "entries": [
+                    {
+                      "id": 5,
+                      "orderId": 1,
+                      "refundId": 1,
+                      "kind": "REFUND",
+                      "amount": -40.0,
+                      "late": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter (including page_invalid). Period errors include period_invalid, period_too_long and period_not_ended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 400,
+                  "error": "bad_request"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 401,
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permission for this merchant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 403,
+                  "error": "forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 404,
+                  "error": "unknown_merchant"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Period overlaps another payout or an entry has already been posted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 409,
+                  "error": "period_overlap"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 500,
+                  "error": "internal_error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Requires closing permission. The start date is inclusive and the end date is exclusive (Europe/Berlin). Close up to 366 completed days. Repeating the same period returns the original payout."
+      }
+    },
+    "/payouts/{id}/entries": {
+      "get": {
+        "tags": [
+          "Payouts"
+        ],
+        "summary": "List payout entries",
+        "operationId": "entries",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "example": 1
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0,
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "example": 0
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "minimum": 1,
+              "maximum": 100
+            },
+            "example": 2
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "First two entries of the January payout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayoutView"
+                },
+                "example": {
+                  "id": 1,
+                  "merchantId": 1,
+                  "periodStart": "2026-01-01",
+                  "periodEnd": "2026-02-01",
+                  "net": 320.5,
+                  "entryCount": 4,
+                  "page": 0,
+                  "size": 2,
+                  "entries": [
+                    {
+                      "id": 1,
+                      "orderId": 1,
+                      "refundId": null,
+                      "kind": "SALE",
+                      "amount": 250.0,
+                      "late": false
+                    },
+                    {
+                      "id": 3,
+                      "orderId": 1,
+                      "refundId": null,
+                      "kind": "FEE",
+                      "amount": -7.5,
+                      "late": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter (including page_invalid)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 400,
+                  "error": "bad_request"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 401,
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permission for this merchant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 403,
+                  "error": "forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 404,
+                  "error": "unknown_payout"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 500,
+                  "error": "internal_error"
+                }
+              }
+            }
+          }
+        },
+        "description": "The page contains a subset of entries. The net amount and entry count cover the entire payout."
+      }
+    },
+    "/orders/{orderId}/trace": {
+      "get": {
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Trace an order across payouts",
+        "operationId": "trace",
+        "parameters": [
+          {
+            "name": "orderId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order 1 across January and February",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceView"
+                },
+                "example": {
+                  "orderId": 1,
+                  "lines": [
+                    {
+                      "entryId": 1,
+                      "payoutId": 1,
+                      "refundId": null,
+                      "periodStart": "2026-01-01",
+                      "periodEnd": "2026-02-01",
+                      "kind": "SALE",
+                      "amount": 250.0,
+                      "late": false
+                    },
+                    {
+                      "entryId": 3,
+                      "payoutId": 1,
+                      "refundId": null,
+                      "periodStart": "2026-01-01",
+                      "periodEnd": "2026-02-01",
+                      "kind": "FEE",
+                      "amount": -7.5,
+                      "late": false
+                    },
+                    {
+                      "entryId": 5,
+                      "payoutId": 2,
+                      "refundId": 1,
+                      "periodStart": "2026-02-01",
+                      "periodEnd": "2026-03-01",
+                      "kind": "REFUND",
+                      "amount": -40.0,
+                      "late": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 400,
+                  "error": "bad_request"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 401,
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permission for this merchant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 403,
+                  "error": "forbidden"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 404,
+                  "error": "unknown_order"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "status": 500,
+                  "error": "internal_error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Follow the original order through each payout. A refund carries its own ID and a reference to the order."
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "EntryView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "orderId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "refundId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "SALE",
+              "FEE",
+              "REFUND"
+            ]
+          },
+          "amount": {
+            "type": "number"
+          },
+          "late": {
+            "type": "boolean",
+            "description": "The event belongs to a previously closed period and was first posted in this payout."
+          }
+        }
+      },
+      "PayoutView": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "merchantId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "periodStart": {
+            "type": "string",
+            "format": "date"
+          },
+          "periodEnd": {
+            "type": "string",
+            "format": "date"
+          },
+          "net": {
+            "type": "number"
+          },
+          "entryCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryView"
+            }
+          }
+        }
+      },
+      "TraceLine": {
+        "type": "object",
+        "properties": {
+          "entryId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "payoutId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "refundId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "periodStart": {
+            "type": "string",
+            "format": "date"
+          },
+          "periodEnd": {
+            "type": "string",
+            "format": "date"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "SALE",
+              "FEE",
+              "REFUND"
+            ]
+          },
+          "amount": {
+            "type": "number"
+          },
+          "late": {
+            "type": "boolean",
+            "description": "The event belongs to a previously closed period and was first posted in this payout."
+          }
+        }
+      },
+      "TraceView": {
+        "type": "object",
+        "properties": {
+          "orderId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TraceLine"
+            }
+          }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "basicAuth": {
+        "type": "http",
+        "scheme": "basic"
+      }
+    }
+  },
+  "security": [
+    {
+      "basicAuth": []
+    }
+  ]
+}
